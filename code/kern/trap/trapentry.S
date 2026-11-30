@@ -66,8 +66,60 @@ _save_context:
     .endm
 
     .macro RESTORE_ALL
+    LOCAL _save_kernel_sp
+    LOCAL _restore_context
 
-    #lab3：填写你在lab3中实现的代码，并进行修改补充
+    #lab3 function1 2412133 / lab5 2412799 双栈改造
+    # CSR 槽位必须经通用寄存器中转（RISC-V 不能从内存直写 CSR）
+    LOAD s1, 32*REGBYTES(sp)          # sstatus
+    LOAD s2, 33*REGBYTES(sp)          # sepc
+
+    # SPP=1 → 回内核态，sscratch 保持不动（本来就不是给用户态用的）
+    # SPP=0 → 回用户态，必须把"本次内核栈顶"写回 sscratch，
+    #          否则下一次核态 trap 的 csrrw 会换到过期的内核栈地址
+    andi s0, s1, SSTATUS_SPP
+    bnez s0, _restore_context
+_save_kernel_sp:
+    addi s0, sp, 36*REGBYTES          # 跨过整个 trapframe = 内核栈顶
+    csrw sscratch, s0
+_restore_context:
+    csrw sstatus, s1
+    csrw sepc, s2
+
+    # 恢复通用寄存器（x0 硬连线为 0，跳过）
+    LOAD x1, 1*REGBYTES(sp)
+    LOAD x3, 3*REGBYTES(sp)
+    LOAD x4, 4*REGBYTES(sp)
+    LOAD x5, 5*REGBYTES(sp)
+    LOAD x6, 6*REGBYTES(sp)
+    LOAD x7, 7*REGBYTES(sp)
+    LOAD x8, 8*REGBYTES(sp)
+    LOAD x9, 9*REGBYTES(sp)
+    LOAD x10, 10*REGBYTES(sp)
+    LOAD x11, 11*REGBYTES(sp)
+    LOAD x12, 12*REGBYTES(sp)
+    LOAD x13, 13*REGBYTES(sp)
+    LOAD x14, 14*REGBYTES(sp)
+    LOAD x15, 15*REGBYTES(sp)
+    LOAD x16, 16*REGBYTES(sp)
+    LOAD x17, 17*REGBYTES(sp)
+    LOAD x18, 18*REGBYTES(sp)
+    LOAD x19, 19*REGBYTES(sp)
+    LOAD x20, 20*REGBYTES(sp)
+    LOAD x21, 21*REGBYTES(sp)
+    LOAD x22, 22*REGBYTES(sp)
+    LOAD x23, 23*REGBYTES(sp)
+    LOAD x24, 24*REGBYTES(sp)
+    LOAD x25, 25*REGBYTES(sp)
+    LOAD x26, 26*REGBYTES(sp)
+    LOAD x27, 27*REGBYTES(sp)
+    LOAD x28, 28*REGBYTES(sp)
+    LOAD x29, 29*REGBYTES(sp)
+    LOAD x30, 30*REGBYTES(sp)
+    LOAD x31, 31*REGBYTES(sp)
+    # sp 最后恢复：它同时是上面所有 LOAD 的基址。
+    # 回用户态时这里换成 SAVE_ALL 存下的用户栈指针。
+    LOAD x2, 2*REGBYTES(sp)
     .endm
 
     .globl __alltraps
@@ -76,6 +128,10 @@ __alltraps:
 
     #lab3:填写你在lab3中实现的代码
     # sp should be the same as before "jal trap"
+    # sp 现在就是 trapframe 首地址；按调用约定把 tf 放进 a0 再调 trap()
+    # sp 是 callee-saved，trap() 返回后不变，直接落到 __trapret
+    mv a0, sp
+    jal trap
 
     .globl __trapret
 __trapret:

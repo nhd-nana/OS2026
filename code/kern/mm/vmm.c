@@ -203,6 +203,35 @@ out:
 }
 
 //lab5 function3 YOUR CODE 
+//lab5 2412133：按 VMA 粒度复制父进程的合法虚拟内存区间
+/* dup_mmap - 把 from 的每个 VMA 在 to 里建一份，并复制页内容 */
+int
+dup_mmap(struct mm_struct *to, struct mm_struct *from)
+{
+    assert(to != NULL && from != NULL);
+    list_entry_t *list = &(from->mmap_list), *le = list;
+
+    while ((le = list_next(le)) != list)
+    {
+        struct vma_struct *vma = le2vma(le, list_link);
+        if (vma->vm_flags & VM_STACK)
+        {
+            /* 栈只建 VMA，页按需缺页分配 —— 但本实验不实现缺页处理，
+             * 所以栈也必须整段复制，否则子进程一压栈就 fault。 */
+        }
+        if (mm_map(to, vma->vm_start, vma->vm_end - vma->vm_start,
+                   vma->vm_flags, NULL) != 0)
+        {
+            return -E_NO_MEM;
+        }
+        if (copy_range(to->pgdir, from->pgdir,
+                       vma->vm_start, vma->vm_end, 0) != 0)
+        {
+            return -E_NO_MEM;
+        }
+    }
+    return 0;
+}
 
 
 
