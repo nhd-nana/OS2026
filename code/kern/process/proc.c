@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <assert.h>
 #include <unistd.h>
+#include <sbi.h>
 
 /* ------------- process/thread mechanism design&implementation -------------
 (an simplified Linux process/thread mechanism )
@@ -497,14 +498,27 @@ do_exit(int error_code)
         panic("do_exit: idleproc/initproc should not exit.\n");
     }
 
-    /* ① 先回收用户地址空间（自己还在用内核栈与 PCB，所以这两个不释放） */
+    /* ① 先回收用户地址空间（自己还在用内核栈与 PCB，所以这两个不释放）。
+     *    mm 可能是共享的（CLONE_VM），必须先 mm_count_dec；
+     *    只有引用计数归零才真正 exit_mmap + put_pgdir + mm_destroy。 */
     if (proc->mm != NULL)
     {
-        exit_mmap(proc->mm);
-        put_pgdir(proc->mm);
-        mm_destroy(proc->mm);
+        struct mm_struct *mm = proc->mm;
+        int last;
         proc->mm = NULL;
         proc->pgdir = 0;
+
+        lock_mm(mm);
+        {
+            last = (mm_count_dec(mm) == 0);
+        }
+        unlock_mm(mm);
+        if (last)
+        {
+            exit_mmap(mm);
+            put_pgdir(mm);
+            mm_destroy(mm);
+        }
     }
 
     /* ② 置退出标志，从 pid 哈希表摘除 */
@@ -626,6 +640,10 @@ init_main(void *arg)
     }
     cprintf("all user-mode processes have quit.\n");
     cprintf("init check memory pass.\n");
+    /* 所有用户进程都已回收，本实验到此结束。
+     * 直接关机：否则 initproc 返回后会经 kernel_thread_entry 走 do_exit 的
+     * "initproc 不该退出" panic，QEMU 停在 kmonitor 里一直挂到 grade 的 90s 超时。 */
+    sbi_shutdown();
     return 0;
 }
 
@@ -689,18 +707,23 @@ do_execve(const char *name, size_t len, unsigned char *binary, size_t size)
 {
     struct mm_struct *mm = current->mm;
 
-    /* ① 先把旧地址空间整个回收掉 */
+    /* ① 先把旧地址空间整个回收掉（同样要先减引用计数，可能是共享的） */
     if (mm != NULL)
     {
+        int last;
         current->mm = NULL;
         current->pgdir = 0;
         lock_mm(mm);
         {
-            exit_mmap(mm);
+            last = (mm_count_dec(mm) == 0);
         }
         unlock_mm(mm);
-        put_pgdir(mm);
-        mm_destroy(mm);
+        if (last)
+        {
+            exit_mmap(mm);
+            put_pgdir(mm);
+            mm_destroy(mm);
+        }
     }
 
     /* ② 建一个新的空地址空间 */
@@ -720,6 +743,9 @@ do_execve(const char *name, size_t len, unsigned char *binary, size_t size)
     {
         goto bad_load;
     }
+
+    /* ④ 这个进程正式持有该 mm 的一个引用（do_exit 里减到 0 才真正释放） */
+    mm_count_inc(mm);
 
     set_proc_name(current, name);
     return 0;
@@ -825,12 +851,20 @@ load_icode(unsigned char *binary, size_t size)
     return 0;
 }
 
-/* do_wait - 等待子进程退出并回收资源 */
+/* do_wait - 等待子进程退出并回收资源
+ *   pid > 0 : 等指定 pid 的子进程
+ *   pid == 0: 等任意一个子进程（用户库的 wait() 就是传 0）
+ *   pid < 0 : 非法参数，直接 -E_BAD_PROC（badarg / test_lab5_process_control 都断言这一点） */
 int
 do_wait(int pid, int *code_store)
 {
     struct proc_struct *proc = current;
     bool has_child = 0;
+
+    if (pid < 0)
+    {
+        return -E_BAD_PROC;
+    }
 
     while (1)
     {

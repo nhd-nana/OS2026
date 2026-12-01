@@ -679,12 +679,42 @@ void print_pgdir(void)
     l1 = 0;
     while ((perm = get_pgtable_items(0, NPDEENTRY, l1, (uintptr_t *)boot_pgdir_va, &l1, &r1)) != 0)
     {
-        /* 第一级一段：虚拟地址 [l1*PDSIZE, r1*PDSIZE)，1GiB 粒度 */
+        /* ⚠️ Sv39 允许"大页"：一级表项若 R/X 置位就是叶子（1GiB gigapage），
+         * 直接指向物理内存，不再是"下一级页表的地址"。entry.S 给内核建的就是
+         * 这样一个 1GiB 叶子；若把它当页表继续下钻，就会把内核镜像当页表读，
+         * 最终 KADDR 出一个未映射地址 → load access fault（cause 5）死循环。 */
+        if (boot_pgdir_va[l1] & (PTE_R | PTE_X))
+        {
+            int p = perm & (PTE_U | PTE_W);
+            uintptr_t start = (uintptr_t)l1 * PDSIZE;
+            uintptr_t end = (uintptr_t)r1 * PDSIZE;
+            cprintf("  %08lx-%08lx %c%c%c\n",
+                    (unsigned long)start, (unsigned long)end,
+                    (p & PTE_U) ? 'u' : '-',
+                    'r',
+                    (p & PTE_W) ? 'w' : '-');
+            l1 = r1;
+            continue;
+        }
         pde_t *pde0_base = (pde_t *)KADDR(PDE_ADDR(boot_pgdir_va[l1]));
 
         l0 = 0;
         while ((perm = get_pgtable_items(0, NPDEENTRY, l0, (uintptr_t *)pde0_base, &l0, &r0)) != 0)
         {
+            /* 二级同理：2MiB megapage 也是叶子 */
+            if (pde0_base[l0] & (PTE_R | PTE_X))
+            {
+                int p = perm & (PTE_U | PTE_W);
+                uintptr_t start = (uintptr_t)l1 * PDSIZE + (uintptr_t)l0 * PTSIZE;
+                uintptr_t end = (uintptr_t)l1 * PDSIZE + (uintptr_t)r0 * PTSIZE;
+                cprintf("  %08lx-%08lx %c%c%c\n",
+                        (unsigned long)start, (unsigned long)end,
+                        (p & PTE_U) ? 'u' : '-',
+                        'r',
+                        (p & PTE_W) ? 'w' : '-');
+                l0 = r0;
+                continue;
+            }
             /* 第二级一段：2MiB 粒度 */
             pte_t *pte_base = (pte_t *)KADDR(PDE_ADDR(pde0_base[l0]));
 

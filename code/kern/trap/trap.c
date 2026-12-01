@@ -108,6 +108,13 @@ void interrupt_handler(struct trapframe *tf) {
             /* sbi_set_timer 是一次性闹钟：不重装，下一次中断永远不会再来 */
             clock_set_next_event();
             ticks++;
+            /* lab5 补充：抢占式调度的必要条件。
+             * 用户态程序（如 spin）在 U 态死循环时，唯一能打断它的就是时钟中断；
+             * 这里置 need_resched，trap() 返回用户态前会检查并 schedule()。
+             * 若当前处于内核态（in_kernel=true），trap() 不会调度，所以不影响内核临界区。 */
+            if (current != NULL) {
+                current->need_resched = 1;
+            }
             if (ticks % TICK_NUM == 0) {
                 print_ticks();
             }
@@ -155,6 +162,12 @@ void exception_handler(struct trapframe *tf) {
             syscall();
             break;
         default:
+            /* 用户态非法访问（faultread / testbss 这类）：本实验没有缺页处理，
+             * 不可能"修好再重试"，只把进程标记为退出（trap() 返回用户态前会
+             * do_exit(-E_KILLED)），否则会反复重试同一条指令直到 grade 超时。 */
+            if (!trap_in_kernel(tf)) {
+                current->flags |= PF_EXITING;
+            }
             print_trapframe(tf);
             break;
     }

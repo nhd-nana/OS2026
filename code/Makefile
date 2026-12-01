@@ -113,6 +113,10 @@ USRCDIR		+= user
 ULIBDIR		+= user/libs
 
 UCFLAGS		+= $(addprefix -I,$(UINCLUDE))
+# 用户程序统一 -O0：`divzero` 靠 `1/zero` 的真实除法演示"RISC-V 除零不产生异常、
+# 商为 -1"，而 -O2 会把这种 C 语言 UB 直接优化掉（实测 GCC 15 输出 value is 0，
+# 与 user/divzero.c 的期望输出 `value is -1.` 不符）。-O0 放在 CFLAGS 之后，覆盖前面的 -O2。
+UCFLAGS		+= -O0
 USER_BINS	:=
 
 $(call add_files_cc,$(call listf_cc,$(ULIBDIR)),ulibs,$(UCFLAGS))
