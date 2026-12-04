@@ -389,12 +389,11 @@ copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)
 
         if (share)
         {
-            /* 共享同一物理页，只加引用+建映射 */
-            page_ref_inc(page);
+            /* 共享同一物理页：只建映射。引用计数由 page_insert 内部统一 +1，
+             * 这里若再手动 page_ref_inc 会把共享页的引用多算一次（泄漏）。 */
             if (page_insert(to, page, start,
                             (*ptep & PTE_USER) | PTE_V) != 0)
             {
-                page_ref_dec(page);
                 return -E_NO_MEM;
             }
         }

@@ -204,42 +204,133 @@ int  do_wait(int pid, int *code_store);
 ### 生成实现的提示词
 
 [PROMPT]
-（待填：重点写清 ① `copy_mm` 要区分 `CLONE_VM` 与普通 fork；
-② `dup_mmap` 要 `lock_mm` 包住；
-③ `copy_range` 遇到未映射的源页要跳过而不是报错；
-④ 栈 VMA 也必须复制页，因为本实验没有缺页处理。）
+完成从父进程生成子进程的完整复制链路：
+`do_fork` 负责创建并接入子进程；`copy_mm` 决定共享还是复制地址空间；
+`dup_mmap` 按 VMA 复制虚拟内存区域；`copy_range` 按页复制页面内容并建立子进程页表映射。最终保证：
+
+- 父进程从 fork 返回子进程 PID；
+- 子进程从 fork 返回 0；
+- 子进程拥有独立 PCB、内核栈、trapframe、必要时的独立用户地址空间；
+- 子进程能被调度器立即看到；
+- 内核线程路径可复用同一套 `do_fork` 框架，不复制用户地址空间。
+
+只修改或完善以下函数，保持函数签名不变：
+
+- `int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)`：`kern/process/proc.c`
+- `static int copy_mm(uint32_t clone_flags, struct proc_struct *proc)`：`kern/process/proc.c`
+- `int dup_mmap(struct mm_struct *to, struct mm_struct *from)`：`kern/mm/vmm.c`
+- `int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)`：`kern/mm/pmm.c`
+
+必要时可增加文件内静态辅助函数，但不得改变上述对外接口。
+
+按"总入口 → 地址空间决策 → VMA 复制 → 页复制"的顺序实现：
+
+- `do_fork` 作为总入口，依次完成 `alloc_proc`、设置父进程、`setup_kstack`、`copy_mm`、
+  `copy_thread`、在临界区内完成 `get_pid`、`hash_proc`、`set_links`，最后 `wakeup_proc` 并返回子进程 PID。
+- `copy_mm` 判断 `clone_flags & CLONE_VM`：共享路径只增加 `mm_count`，不调用 `dup_mmap`；
+  普通 fork 路径创建新 `mm_struct`、建立新页目录、调用 `dup_mmap` 复制 VMA 和页面。
+- `dup_mmap` 按父进程 `mmap_list` 顺序复制 `vma_struct`，保持区间顺序和权限一致，插入子进程
+  `mmap_list`，再对每个 VMA 调用 `copy_range(..., share=false)`。
+- `copy_range` 逐页处理：源 PTE 无效则跳过；`share=true` 只建立映射并正确增加引用计数；
+  `share=false` 分配新页、复制整页内容、建立新映射，并保持源页权限语义。
+
+所有失败路径必须释放已分配资源，不得留下半初始化 PCB、内核栈、VMA 或页表项。
+进程树、哈希表、状态位和共享 `mm_count` 的修改必须在合适临界区内完成。
+`dup_mmap` 访问父进程 VMA 时使用 `lock_mm`/`unlock_mm` 保护，并保证所有返回路径解锁。
 
 [RELY]
 
-| 依赖 | 位置 | 提供什么 |
-|---|---|---|
-| `lock_mm` / `unlock_mm` / `mm_count_inc` / `mm_count_dec` | `vmm.h` | mm 的互斥与引用计数 |
-| `mm_create` / `setup_pgdir` / `mm_map` / `exit_mmap` | `vmm.c` / `proc.c` | 建地址空间与 VMA |
-| `get_pte` / `page_insert` / `page2kva` / `pte2page` / `alloc_page` | `pmm.c` / `pmm.h` | 页表操作与页分配 |
-| `list_next` / `le2vma` | `libs/list.h` / `vmm.h` | 遍历 VMA 链表 |
-| `PTE_USER` / `PTE_V` | `mmu.h` | 复制时保留权限 |
+可以依赖并使用以下已有宏、结构体、函数和约定：
+
+- **宏与常量**：`CLONE_VM`、`PGSIZE`、`PTE_V`、`PTE_W`、`PTE_U`、`PTE_USER` 等现有页表权限宏、`E_NO_MEM` 等现有错误码。
+- **数据结构**：`struct proc_struct`、`struct mm_struct`、`struct vma_struct`、`struct trapframe`、
+  `struct Page`、`pde_t`、`pte_t`、`proc_list`、`hash_list`、`mmap_list`、`mmap_cache`。
+- **进程相关**：`alloc_proc`、`setup_kstack`、`put_kstack`、`copy_thread`、`get_pid`、`set_links`、
+  `hash_proc`、`wakeup_proc`、`current`、`kfree`。
+- **内存相关**：`mm_create`、`setup_pgdir`、`mm_destroy`、`lock_mm`、`unlock_mm`、`find_vma`、
+  `get_pte`、`page_insert`、`page2kva`、`pte2page`、`alloc_page`、`free_page`、必要时 `tlb_invalidate`。
+- **中断/并发**：`local_intr_save`、`local_intr_restore` 及现有锁约定。
+- **引用计数约定**：共享地址空间时必须 `mm_count_inc`；新建地址空间的 `mm_count` 按本实验已有
+  `mm_create`/`mm_destroy` 约定维护，不得重复计数或漏计数。
 
 [GUARANTEE]
 
 ```c
+int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf);
 static int copy_mm(uint32_t clone_flags, struct proc_struct *proc);
 int dup_mmap(struct mm_struct *to, struct mm_struct *from);
 int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share);
-int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf);
 ```
+
+必须保证：
+
+- fork 对外语义正确：父进程返回子 PID，子进程返回 0；
+- 子进程 PCB、内核栈、trapframe、PID、父子关系、`proc_list`、`hash_list` 正确建立；
+- 普通 fork 下子进程拥有独立用户地址空间映像；
+- `CLONE_VM` 或内核线程路径不错误复制用户地址空间；
+- VMA 区间顺序、权限和页表映射正确；
+- 所有错误路径资源释放正确，所有共享/临界区操作正确。
 
 [SPECIFICATION]
 
-- Pre（`copy_range`）：`start`、`end` 页对齐且满足 `USER_ACCESS(start, end)`。
-- Post：目标页表的 `[start,end)` 与源内容一致、权限一致、引用计数正确。
-- Case 1（源页未映射，如未触碰的栈页）→ 跳过，继续下一页，**不报错**。
-- Case 2（`share=1`）→ `page_ref_inc` + 只建映射，不复制内容。
-- Case 3（`share=0`）→ `alloc_page` + `memcpy` + `page_insert`。
-- Case 4（`clone_flags & CLONE_VM`）→ `mm_count_inc(oldmm)` 共享，不复制。
+**1. `do_fork(clone_flags, stack, tf)`**
+
+- 调用 `alloc_proc` 分配子进程 PCB；失败返回错误。
+- 设置 `proc->parent = current`，并初始化必要字段。
+- 调用 `setup_kstack(proc)` 建立内核栈；失败释放 PCB 并返回错误。
+- 调用 `copy_mm(clone_flags, proc)` 建立子进程地址空间；失败释放内核栈和 PCB。
+- 调用 `copy_thread(proc, stack, tf)` 复制父进程 trapframe 并准备子进程执行上下文；
+  子进程用户态返回 0 由 `copy_thread` 设置 `trapframe->a0 = 0` 完成。
+- 在 `local_intr_save`/`restore` 临界区内依次完成：`proc->pid = get_pid()`、`hash_proc(proc)`、
+  `set_links(proc)`，确保子进程加入进程树和哈希表，调度器可见。
+- 调用 `wakeup_proc(proc)` 将子进程置为可运行状态。
+- 成功返回子进程 PID；失败按已有清理顺序回滚，不得泄漏资源。
+- 不得在 `do_fork` 中直接手写页表复制逻辑，页表复制必须走 `copy_mm`/`dup_mmap`/`copy_range`。
+
+**2. `copy_mm(clone_flags, proc)`**
+
+- 若 `clone_flags & CLONE_VM`：共享地址空间路径。若 `current->mm != NULL`，设置
+  `proc->mm = current->mm` 并 `mm_count_inc(current->mm)`；若 `current->mm == NULL`，设置
+  `proc->mm = NULL`。不得调用 `dup_mmap`。
+- 普通 fork 路径：若 `current->mm == NULL`，说明无用户地址空间可复制，设置 `proc->mm = NULL` 并成功返回。
+- 普通 fork 且有父进程 mm：调用 `mm_create` 创建子进程 mm；失败返回 `-E_NO_MEM`。
+- 调用 `setup_pgdir(proc->mm)` 建立新页目录；失败销毁新 mm 并返回错误。
+- 调用 `dup_mmap(proc->mm, current->mm)` 复制 VMA 和页面；失败清理新页目录/mm 并返回错误。
+- 成功后设置 `proc->mm`，并按实验约定维护新 mm 的引用计数。
+- 所有失败路径不得留下半初始化 mm 或页目录。
+
+**3. `dup_mmap(to, from)`**
+
+- 使用 `lock_mm(from)` 保护父进程 VMA 遍历，所有返回路径必须 `unlock_mm(from)`。
+- 按 `from->mmap_list` 顺序遍历每个 `vma_struct`。
+- 为每个 VMA 分配新 `vma_struct`，复制 `vm_start`、`vm_end`、`vm_flags` 等字段，设置 `vm_mm = to`，初始化链表节点。
+- 将新 VMA 按 `vm_start` 有序插入 `to->mmap_list`，保持区间顺序和权限一致；插入前检查不与已有 VMA 重叠。
+  更新或失效 `to->mmap_cache` 的缓存语义。
+- 对每个 VMA 调用 `copy_range(to->pgdir, from->pgdir, vma->vm_start, vma->vm_end, false)` 复制页面并建立映射。
+- 任一 VMA 复制或 `copy_range` 失败时返回错误；不得留下非法、重叠或半初始化 VMA。
+  由 `copy_mm`/`do_fork` 统一清理已建立资源。
+- 成功返回 0。
+
+**4. `copy_range(to, from, start, end, share)`**
+
+- 断言 `start`、`end` 按页对齐，按 `PGSIZE` 从 `start` 遍历到 `end`。
+- 对每页调用 `get_pte(from, start, 0)` 获取源 PTE；若源 PTE 为空或无效，跳过该页。
+- 若 `share == true`：取源页 `pte2page(*src_pte)`，调用 `page_insert(to, page, start, perm)` 建立共享映射；
+  **由 `page_insert` 正确增加页面引用计数**。`perm` 从源 PTE 中提取用户/写等有效权限位，不得无条件扩大权限。
+- 若 `share == false`：调用 `alloc_page` 分配新页；失败返回 `-E_NO_MEM`。用 `page2kva` 获取源页和目标页
+  内核虚拟地址，`memcpy` 复制整页 `PGSIZE` 内容；调用 `page_insert(to, new_page, start, perm)` 建立新映射。
+  `perm` 保持源页权限语义；`page_insert` 失败时释放新页并返回错误。
+- 不得复制无效 PTE；不得让子进程映射到错误物理页；不得破坏源页内容和源页表。
+- 成功返回 0，失败返回负错误码。
 
 ### 测试覆盖说明
 
-（待填：`badarg` / `exit` / `spin` / `forktest` 的实测判据）
+| 覆盖点 | 判据来源 | 实测 |
+|---|---|---|
+| `do_fork` 建子进程、父进程返回子 PID | `badarg` 的 `fork ok.` | PASS |
+| fork 后父子独立地址空间 + `waitpid` 回收 | `exit` 的 `waitpid.*ok.*` / `exit pass.` | PASS |
+| fork 出的子进程可被 `kill`、父进程 `wait` 回收 | `spin` 的 `kill returns 0` / `wait returns 0` | PASS |
+| 连续 fork 32 个子进程再逐个 wait | `forktest` 的 `I am child 31/19/13/0` / `forktest pass.` | PASS |
 
 ---
 
@@ -292,7 +383,50 @@ int do_kill(int pid);
 
 **负责**：2412133-吕鹏哲
 
-（待填：写清 ① 用户程序符号为什么要单独 `add-symbol-file`；
-② 怎么从 `syscall()` 的 C 代码单步到内联汇编里的 `ecall`；
-③ QEMU 侧怎么打断 `Continuing` 再下断点；
-④ TCG 如何把 `ecall`/`sret` 翻译成 CSR 读写。）
+### 生成调试过程的提示词
+
+[PROMPT]
+用 GDB 观测 RISC-V 用户程序一次系统调用的特权级往返：`ecall` 从 U 态 trap 进内核，`sret` 从内核回 U 态。
+要求：
+
+1. 找到 `ecall` 和 `sret` 两条指令的**精确地址**——用户程序被 `load_icode` 拷到 `0x800020` 起，不在内核
+   符号表里，要 `add-symbol-file obj/__user_hello.out` 单独加载用户符号；`ecall` 在 `asm volatile` 里没有
+   行号映射（`break syscall.c:26` 会落到 `return ret`），所以别按行号下断，用 `objdump -d` 抠地址。
+2. 在 `ecall` 处断下，打印 `pc/a0/sp`，再 `si` 单步，确认跳到内核陷阱入口（`stvec`=`__alltraps`）且 `sp`
+   切成内核栈。
+3. 在 `__trapret` 末尾的 `sret` 处断下，`si` 单步，确认回到用户态 `ecall+4`。
+4. 读 QEMU 4.1.1 源码，讲清 TCG 如何把 `ecall`/`sret` 翻译成对 CSR（`sepc`/`scause`/`mstatus`）和
+   特权级的读写。
+
+[RELY]
+
+| 依赖 | 位置 | 提供什么 |
+|---|---|---|
+| `objdump -d` | `riscv64-unknown-elf-objdump` | 从反汇编抠 `ecall`/`sret`/`__trapret` 地址 |
+| `-s -S` | QEMU 参数 | gdbstub 停在第一条指令等 gdb |
+| `add-symbol-file` | gdb | 加载用户程序符号（默认 `file bin/kernel` 只有内核符号） |
+| `trans_ecall`/`trans_sret` | `qemu-4.1.1/target/riscv/insn_trans/trans_privileged.inc.c` | ecall/sret 的 TCG 翻译 |
+| `helper_sret` | `qemu-4.1.1/target/riscv/op_helper.c` | sret 的运行时 helper |
+| `riscv_cpu_do_interrupt` | `qemu-4.1.1/target/riscv/cpu_helper.c` | 陷阱分发：写 scause/sepc/stvec、切特权级 |
+
+[GUARANTEE]
+
+给出四个断点的实测 `pc`/`sp`/`a0` 值，并说明每次 `si` 前后特权级与栈的变化；给出 TCG 翻译链路
+（指令 → helper → CSR 读写）的文字结论。
+
+[SPECIFICATION]
+
+- Pre：`make` 已编译（默认跑 `hello`），QEMU `-s -S` 起好，gdb `file bin/kernel` + `add-symbol-file obj/__user_hello.out`。
+- Post：能复现 `ecall`（用户低地址 → 内核高地址、用户栈 → 内核栈）与 `sret`（内核 → 用户 ecall+4）两条链路。
+- Case 1：`ecall` 处 `a0==30`（`SYS_putc`），`sp==0x7ffffdd0`（用户栈）。
+- Case 2：`ecall` 后 `pc==0xffffffffc0200d98`（`__alltraps`），`sp==0xffffffffc0495000`（内核栈）。
+- Case 3：`sret` 后 `pc==0x800174`（=ecall+4）。
+
+### 测试覆盖说明（实测判据）
+
+| 覆盖点 | 判据 | 实测 |
+|---|---|---|
+| `ecall` 前用户态 | `pc=0x800170`、`a0=30`、`sp=0x7ffffdd0` | 命中 |
+| `ecall` 后进内核 | `pc=0xffffffffc0200d98`、`sp=0xffffffffc0495000` | 命中 |
+| `sret` 前内核态 | `pc=0xffffffffc0200e5e` | 命中 |
+| `sret` 后回用户 | `pc=0x800174`（=ecall+4） | 命中 |

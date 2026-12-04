@@ -265,30 +265,46 @@ init_main → do_wait(0, NULL) 挂起，等用户进程退出
 
 **一、模块功能描述**
 
-把父进程的执行环境复制成一个新子进程：PCB、内核栈、trapframe、用户地址空间映像。
+把父进程的执行环境复制成一个新子进程：PCB、内核栈、trapframe、用户地址空间映像。四个函数串成
+"总入口 → 地址空间决策 → VMA 复制 → 页复制"：
 
-| 函数 | 要点 |
-|---|---|
-| `copy_mm` | `CLONE_VM` → `mm_count_inc` 共享；否则 `mm_create` + `setup_pgdir` + `dup_mmap` |
-| `do_fork` | 用 `set_links` 维护 `cptr/yptr/optr` 进程树（不再裸 `list_add`） |
-| `dup_mmap` | `lock_mm` → 遍历 `from->mmap_list`，逐个 `mm_map` 建区间 + `copy_range` 复制页 → `unlock_mm` |
-| `copy_range` | 按 `PGSIZE` 步进：`get_pte(from)` 取源页 → `alloc_page` → `memcpy` → `page_insert(to,...)` |
+| 函数 | 位置 | 要点 |
+|---|---|---|
+| `do_fork` | `proc.c` | 总入口：`alloc_proc` → `setup_kstack` → `copy_mm` → `copy_thread` →（临界区 `get_pid`+`hash_proc`+`set_links`）→ `wakeup_proc` |
+| `copy_mm` | `proc.c` | `CLONE_VM` → `mm_count_inc` 共享；否则 `mm_create` + `setup_pgdir` + `dup_mmap` |
+| `dup_mmap` | `vmm.c` | `lock_mm` → 遍历 `from->mmap_list`，逐个 `mm_map` 建区间 + `copy_range` 复制页 → `unlock_mm` |
+| `copy_range` | `pmm.c` | 按 `PGSIZE` 步进：`get_pte(from)` 取源页 →（share ? 共享 : `alloc_page`+`memcpy`）→ `page_insert(to,...)` |
 
 **二、实现要点**
 
+`do_fork` 与 lab4 的差别只有一处：接入进程链表时用 `set_links(proc)` 维护 `cptr/yptr/optr`
+进程树，而不是裸 `list_add`。其余骨架（`alloc_proc`→`setup_kstack`→`copy_mm`→`copy_thread`→
+临界区内 `get_pid`/`hash_proc`/`set_links`→`wakeup_proc`）与 lab4 一致。
+
+`copy_mm` 是"共享 vs 复制"的分叉点：
+
 ```c
-int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share) {
-    do {
-        pte_t *ptep = get_pte(from, start, 0);
-        if (ptep == NULL || (*ptep & PTE_V) == 0) { start += PGSIZE; continue; }  // 未触碰的栈页
-        struct Page *page = pte2page(*ptep);
+if (oldmm == NULL) { proc->mm = NULL; return 0; }                    // 内核线程没有用户空间
+if (clone_flags & CLONE_VM) { mm_count_inc(oldmm); proc->mm = oldmm; return 0; }  // 线程共享
+// 普通 fork：mm_create + setup_pgdir + dup_mmap，成功后 mm_count_inc(mm)
+```
+
+`copy_range` 是本模块的核心，两条路径：
+
+```c
+do {
+    pte_t *ptep = get_pte(from, start, 0);
+    if (ptep == NULL || (*ptep & PTE_V) == 0) { start += PGSIZE; continue; }  // 未触碰的栈页
+    struct Page *page = pte2page(*ptep);
+    if (share) {
+        page_insert(to, page, start, (*ptep & PTE_USER) | PTE_V);   // 共享：引用计数由 page_insert +1
+    } else {
         struct Page *newpage = alloc_page();
-        memcpy(page2kva(newpage), page2kva(page), PGSIZE);
-        page_insert(to, newpage, start, (*ptep & PTE_USER) | PTE_V);
-        start += PGSIZE;
-    } while (start != 0 && start < end);
-    return 0;
-}
+        memcpy(page2kva(newpage), page2kva(page), PGSIZE);          // 真复制
+        if (page_insert(to, newpage, start, (*ptep & PTE_USER) | PTE_V) != 0) { free_page(newpage); return -E_NO_MEM; }
+    }
+    start += PGSIZE;
+} while (start != 0 && start < end);
 ```
 
 **三、两个关键决策**
@@ -297,9 +313,37 @@ int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool shar
    但本实验没有缺页处理（lab9 才做），所以栈页不复制，子进程一压栈就 fault。必须也复制。
 2. **权限位跟着 VMA 走**：`VM_READ→PTE_R`、`VM_WRITE→PTE_W`、`VM_EXEC→PTE_X`，且所有用户页都要 `PTE_U`。
 
-**四、测试覆盖说明**
+**四、最终提示词**
 
-`badarg`（`fork ok.`）、`exit`（父子 + `waitpid`）、`spin`（`kill`）、`forktest`（连造 32 个子进程再逐个 wait）。
+四段式原文见 `report/prompt.md` 的「功能模块三」。写进 `[PROMPT]`/`[SPECIFICATION]` 的
+不可协商约束有四处：
+
+1. `copy_mm` 必须区分 `CLONE_VM`（共享 + `mm_count_inc`）与普通 fork（新建 + `dup_mmap`）；
+   内核线程（`current->mm == NULL`）两种路径都不得错误复制用户地址空间。
+2. `dup_mmap` 访问父进程 VMA 必须 `lock_mm`/`unlock_mm` 包住，所有返回路径解锁。
+3. `copy_range` 遇到未映射的源页（如未触碰的栈页）要跳过，不能报错。
+4. 栈 VMA 也必须复制页——本实验没有缺页处理，否则子进程一压栈就 fault。
+
+**五、实现迭代过程（复核记录）**
+
+本模块代码是葛熠在 `431d631` 里的初版（`make grade` 已 130/130）。我接手后做的是**逐条对照
+`[SPECIFICATION]` 复核**，而不是从零重写。复核发现一处与 spec 不符的隐患：
+
+| 位置 | 问题 | 依据 | 修法 |
+|---|---|---|---|
+| `copy_range` 的 `share=true` 分支 | 先 `page_ref_inc(page)` 再 `page_insert`，而 `page_insert` 内部也会 `page_ref_inc`（`pmm.c:434`），共享页引用计数被**多算一次**（泄漏） | `[SPECIFICATION]` 4 明确"由 `page_insert` 正确增加页面引用计数" | 删掉手动 `page_ref_inc`/`page_ref_dec`，只留 `page_insert` |
+
+该分支在 lab5 里是**死代码**（`dup_mmap` 恒传 `share=0`，`CLONE_VM` 路径根本不进 `copy_range`），
+所以不影响 130/130，但为对齐 spec 仍修正了。
+
+**六、测试覆盖说明**
+
+| 覆盖点 | 测试手段 | 结果 |
+|---|---|---|
+| `do_fork` 建子进程、父返回子 PID | `badarg` 的 `fork ok.` | PASS |
+| fork 后父子独立地址空间 + `waitpid` 回收 | `exit` 的 `waitpid.*ok.*` / `exit pass.` | PASS |
+| fork 出的子进程可被 `kill`、父 `wait` 回收 | `spin` 的 `kill returns 0` / `wait returns 0` | PASS |
+| 连续 fork 32 个子进程再逐个 wait | `forktest` 的 `I am child 31/19/13/0` / `forktest pass.` | PASS |
 
 ### 功能模块四：退出 / 让出 / 终止
 
@@ -335,12 +379,25 @@ int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool shar
 
 #### 2. GDB 调试 `ecall` / `sret`（分支任务）
 
-（2412133 吕鹏哲 · 详细答案见 `实验步骤.md` §15.2）
+（2412133 吕鹏哲 · 完整流程与地址见 `实验步骤.md` §12 / §15.2）
 
-- 用户程序符号默认没加载，要 `add-symbol-file obj/__user_exit.out`
-- 观测 `ecall`：`b user/libs/syscall.c:18` → `si` 到 `ecall` → `x/7i $pc`
-- 观测 `sret`：让 ucore 停在 `__trapret` 的 `sret` 前，QEMU 侧 `Ctrl+C` 打断再下断点
-- TCG：QEMU 如何把 `ecall`/`sret` 翻译成 CSR 读写
+**观测到的特权级往返**：GDB 单步把一次系统调用钉在四个断点上——`ecall`（`0x800170`，
+`a0=30=SYS_putc`，`sp`=用户栈 `0x7ffffdd0`）→ 陷阱入口 `__alltraps`（`0xffffffffc0200d98`，
+`sp` 切成内核栈 `0xffffffffc0495000`）→ `__trapret` 末尾的 `sret`（`0xffffffffc0200e5e`）→
+回到用户态 `0x800174`（=ecall+4）。地址本身就能看穿特权级：用户态是低地址 `0x0000000000800xxx`，
+内核态是高地址 `0xffffffffc020xxxx`。
+
+**TCG 怎么翻译这两条指令**（读 QEMU 4.1.1 源码）：
+
+- `ecall` → `trans_ecall` 只生成 `generate_exception(U_ECALL)`，即调用 `helper_raise_exception`
+  把"待处理异常"标志挂起；真正切特权级的是主循环随后调的 `riscv_cpu_do_interrupt`：写
+  `scause=8`、`sepc=pc`、`SPP=U`、`SIE=0`，`pc=stvec`，再 `set_mode(S)`。
+- `sret` → `trans_sret` 生成 `helper_sret`：读 `sepc`、`SPP`，恢复 `SIE=SPIE`、清 `SPIE`、`SPP=U`，
+  `set_mode(旧SPP)` 切回 U，返回 `sepc`。
+
+一句话：ecall/sret 在 QEMU 里不是黑盒，而是"指令 → TCG helper 调用 → 改几个 CSR 字段 + 改
+`env->priv`"。这也正是 lab2"双重 GDB"能观测地址翻译的原因——QEMU 一切行为最终都落在可下断点的
+C 函数上。
 
 #### 3. `RESTORE_ALL` 双栈改造（技术说明）
 
@@ -509,4 +566,4 @@ Total Score: 130/130
 - [x] lab2/3/4 回填 + 四处材料/工具链兼容修复（葛熠）
 - [x] `make grade` = **130/130**
 - [ ] 截图：`report/images/lab5_make_qemu.png`、`lab5_grade.png`
-- [ ] 分支任务 GDB（吕鹏哲）
+- [x] 分支任务 GDB（吕鹏哲）→ GDB 观测 ecall/sret 特权级往返 + 读 QEMU 源码讲 TCG
