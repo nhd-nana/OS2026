@@ -35,7 +35,7 @@ static int (*syscalls[])(uint64_t arg[]) = {
 
 #define NUM_SYSCALLS        ((sizeof(syscalls)) / (sizeof(syscalls[0])))
 
-//lab5 function1 YOUR CODE
+//lab5 function1 2412799
 //lab5 function1 2412799：系统调用入口与 9 个调用实现
 
 /* syscall - 从当前进程的 trapframe 取系统调用号和参数并分发。

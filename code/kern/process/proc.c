@@ -93,7 +93,7 @@ int do_execve(const char *name, size_t len, unsigned char *binary, size_t size);
 //lab4 请补充你在lab4中的代码
 //lab4 2412679 回填：进程创建基础实现（alloc_proc / copy_thread / do_fork / kernel_thread / proc_init）
 
-//lab5 function2 YOUR CODE update alloc_proc
+//lab5 function2 2412679 update alloc_proc
 //lab5 2412679：alloc_proc 补 lab5 新增字段（exit_code / wait_state / cptr,yptr,optr）
 static struct proc_struct *
 alloc_proc(void)
@@ -266,7 +266,7 @@ find_proc(int pid)
     return NULL;
 }
 
-//lab5 function2 YOUR CODE update kernel_thread
+//lab5 function2 2412679 update kernel_thread
 //lab5 2412679
 /* kernel_thread - 把 fn(arg) 包装成"第一次运行看起来像刚从 trap 返回"的内核线程。
  * s0/s1 是 callee-saved，能活过 RESTORE_ALL；epc 指向 kernel_thread_entry，
@@ -330,7 +330,7 @@ put_pgdir(struct mm_struct *mm)
     free_page(kva2page(mm->pgdir));
 }
 
-//lab5 function3 YOUR CODE update copy_mm
+//lab5 function3 2412799 update copy_mm
 //lab5 2412133
 /* copy_mm - 决定子进程与父进程共享还是复制地址空间。
  * CLONE_VM（内核线程）：共享父进程的 mm，只加引用计数。
@@ -385,7 +385,7 @@ bad_mm:
     return -E_NO_MEM;
 }
 
-//lab5 function2 YOUR CODE
+//lab5 function2 2412679
 //lab5 2412679
 /* copy_thread - 把 trapframe 模板放到新内核栈顶，并设好首次切换入口 */
 static void
@@ -447,7 +447,7 @@ bad_fork_cleanup_proc:
 }
 
 
-//lab5 function3 YOUR CODE
+//lab5 function3 2412799
 //lab5 2412679
 /* proc_init - 建立 idleproc 与 initproc */
 void
@@ -485,7 +485,7 @@ proc_init(void)
     set_proc_name(initproc, "init");
 }
 
-//lab5 function4 YOUR CODE
+//lab5 function4 2412679
 //lab5 2412679
 /* do_exit - 结束当前进程。不返回。 */
 int
@@ -618,7 +618,7 @@ do_kill(int pid)
 #define KERNEL_EXECVE2(x, xstart, xsize) __KERNEL_EXECVE2(x, xstart, xsize)
 
 
-//lab5 function2 YOUR CODE
+//lab5 function2 2412679
 //lab5 2412679：用户进程启动链
 
 

@@ -366,7 +366,7 @@ void exit_range(pde_t *pgdir, uintptr_t start, uintptr_t end)
 }
 
 
-//lab5 function3 YOUR CODE 
+//lab5 function3 2412799 
 //lab5 2412133：按页粒度复制，并在目标页表里建立新映射
 /* copy_range - 把 from 页表在 [start,end) 上的映射逐页复制到 to
  * share=1 表示共享物理页（写时复制的前置），本实验用 0（真复制）。 */
@@ -421,7 +421,7 @@ copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)
 }
 
 
-//LAB4 function1 YOUR CODE
+//LAB4 function1 2412799
 //LAB4 function1 2412799：页表项维护
 // page_insert - 建立或更新 la -> page 的映射
 int page_insert(pde_t *pgdir, struct Page *page, uintptr_t la, uint32_t perm) {

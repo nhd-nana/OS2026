@@ -1,0 +1,512 @@
+# 操作系统实验报告
+
+## 实验基本信息
+
+| 项目 | 内容 |
+|---|---|
+| 实验名称 | Lab 5：用户程序 |
+| 小组成员 | 2412799-葛熠（队长）、2412133-吕鹏哲、2412679-钟一成 |
+| 完成日期 | 2026-12-05 |
+
+### 小组分工
+
+| 成员 | 负责的模块 |
+|---|---|
+| 2412799-葛熠 | lab2/lab3/lab4 代码回填、环境与构建、**`RESTORE_ALL` 双栈改造**、**功能模块一**（`exception_handler` 的 `USER_ECALL` 分支 + `syscall` + 9 个 `sys_*` + `print_pgdir`）、报告统稿 |
+| 2412679-钟一成 | **功能模块二**（`alloc_proc`/`kernel_thread`/`init_main`/`user_main`/`kernel_execve`/`do_execve`/`load_icode`/`do_wait`）、**功能模块四**（`do_exit`/`do_yield`/`do_kill`）、思考题「用户程序何时被预加载」 |
+| 2412133-吕鹏哲 | **功能模块三**（`copy_mm` + `dup_mmap` + `copy_range` + `do_fork` 更新）、分支任务 GDB 调试 `ecall`/`sret` |
+
+## 一、实验目的
+
+来自指导书，三条：
+
+1. 了解**第一个用户进程**创建过程；
+2. 了解**系统调用框架**的实现机制；
+3. 了解 ucore 如何用 `sys_fork` / `sys_exec` / `sys_exit` / `sys_wait` 实现进程管理。
+
+落到代码上，就是让内核从 lab4 的「只能跑内核线程、全程 S 态」推进到「能跑真正的用户程序」：
+
+```
+lab4 结束：只有 idleproc / initproc 两个内核线程，从未进过 U 态
+lab5 目标：init_main → user_main → kernel_execve → 伪造 trapframe → __trapret → sret
+          → 第一次进入 U 态
+          → 用户程序 ecall 请求服务 → exception_handler → syscall → do_*
+          → sret 回 U 态
+          → exit → do_exit → 僵尸态 → 父进程 do_wait 回收
+```
+
+## 二、实验环境
+
+| 项 | 值 |
+|---|---|
+| 宿主机 | Windows 11 + WSL2（Ubuntu 22.04） |
+| 交叉工具链 | `riscv64-unknown-elf-gcc 15.1.0`、GDB 16.3（`/opt/riscv-elf-toolchains/bin`） |
+| 模拟器 | 本地编译的 **QEMU 4.1.1**（`~/opt/qemu-4.1.1/bin/qemu-system-riscv64`），OpenSBI v0.4 |
+| 构建命令 | 在 `<仓库根>/code` 下 `make`、`make qemu`、`make grade` |
+
+**为什么必须 4.1.1**：`Makefile` 的 `qemu`/`debug` 与 `tools/grade.sh` 都用
+`-device loader,file=bin/ucore.img,addr=0x80200000`。若 PATH 里排在前面的 QEMU 7.0，
+它不给 OpenSBI 传 `next_addr`，固件跳到 `0x0`，内核根本没装载——表现是 `make grade`
+**不报错但 0 分**、串口日志只剩 banner。
+
+**本章新增的四处材料/工具链兼容修复**：
+
+| 报错 / 现象 | 原因 | 改法 |
+|---|---|---|
+| `best_fit_pmm.h: No such file` | 材料 `default_pmm.c:3` include 了它却没提供文件（lab4 同样缺） | 自建同名头，只声明 `default_pmm_manager` |
+| `'PHYSICAL_MEMORY_END' undeclared` | `memlayout.h` 缺宏 | 补 `#define PHYSICAL_MEMORY_END 0x88000000` |
+| `static declaration of 'free_area' follows non-static` | lab5 的 `default_pmm.h` 已 `extern free_area_t free_area` | `default_pmm.c` 里去掉 `static` |
+| GCC 14 把 `-Wint-conversion` / `-Wincompatible-pointer-types` 当 error | 材料按老编译器写的 | `CFLAGS` 加 `-Wno-int-conversion -Wno-incompatible-pointer-types`（不改任何给定源文件） |
+
+另有一处**评分口径**差异：`grade.sh:329` 硬性要求打印 `memory management: default_pmm_manager`，
+而 lab4 我们把这个 manager 命名为 `best_fit_pmm_manager`。本章把 `.name` 改成
+`"default_pmm_manager"`（算法仍是 Best-Fit），并改用框架给的 `default_check` 作为 `.check`。
+
+## 三、实验整体逻辑分析
+
+### 3.1 本章节的逻辑主线
+
+指导书把这章概括为四条主线：**用户态如何获得内核服务**、**第一个用户进程如何被启动**、
+**用户进程如何被复制**、**进程如何退出**。换成"要解决什么问题"的顺序，是这样四步：
+
+1. **先让用户态能进门**（模块一）。用户程序运行在 U 态，不能直接调 `sbi_console_putchar`、
+   不能改页表、不能遍历进程链表。它唯一能做的是把系统调用号和参数放进 `a0~a5`，然后 `ecall`。
+   所以必须先有"异常入口识别 `CAUSE_USER_ECALL` → 分发到 `sys_*` → 结果写回 `a0` → `sret`"这条闭环。
+   没有它，后面所有用户程序连一行 `cprintf` 都打不出来。
+2. **再让第一个用户进程被造出来**（模块二）。这是全章最难的一步，因为它要解决一个"鸡生蛋"问题：
+   正常路径是"U 态 `ecall` → S 态处理 → `sret` 回 U 态"，可内核此刻在 S 态，
+   没有"用户态异常返回"可以借用。`kernel_execve` 的做法是**伪造一次中断返回**：
+   在内核栈上手工造一个 trapframe，把 `sp` 指过去，再 `j __trapret`，
+   于是 `RESTORE_ALL` + `sret` 把 CPU 送进 U 态。
+3. **再让进程能被复制**（模块三）。`fork` 要复制的不只是 PCB，还有整个用户地址空间。
+   `copy_mm` 决定共享还是复制，`dup_mmap` 按 VMA 粒度复制区间，`copy_range` 按页粒度复制内容。
+4. **最后让进程能结束**（模块四）。退出不能"一次删光"——进程还在用自己的内核栈和 PCB，
+   所以 `do_exit` 只释放用户地址空间、置僵尸态、唤醒父进程，真正回收留给 `do_wait`。
+
+整章的技术难点集中在**两个"跨特权级"的地方**：进 U 态（模块二）和出 U 态（模块一/`RESTORE_ALL`）。
+这两处都不是"写对一个函数"就行的，而是要求 trapframe 的字段、`sstatus` 的位、`satp`、
+`sscratch` 四者同时正确——任何一处错，表现都是"fault 在某个看似无关的函数里"。
+
+### 3.2 功能的逐步实现
+
+我们按"能编译 → 能进 U 态 → 能系统调用 → 能 fork/exit"四级推进，每级都有明确判据：
+
+1. **回填 lab2/3/4**（葛熠）。指导书写明"本实验依赖实验 2/3/4"。不搬 `page_init` 与 Best-Fit，
+   `npage`/`pages[]`/空闲链表全空；不搬 `interrupt_handler`/`exception_handler`，
+   `trap.c` 直接编译失败（实测 `implicit declaration of 'interrupt_handler'`）。
+   判据：`make` 0 error、`make qemu` 能看到 `check_*` 全过。
+2. **`RESTORE_ALL` 双栈改造**（葛熠）。lab4 那版只能用于纯内核。判据：改完不影响内核态运行。
+3. **写模块一 + `print_pgdir`**（葛熠），并打通"第一次进 U 态"。
+   判据：`make run-nox-hello` 打印 `Hello world!!.` / `I am process 2.` / `hello pass.`。
+   **这一步踩了三个坑**（见 §四模块二的"三个坑"，都是进 U 态时暴露的）。
+   此时 `make grade` = **88/130**（8/13 个程序通过）。
+4. **修模块二/四的 fork/wait/exit 链路**（钟一成）。判据：`make grade` = **130/130**。
+5. **统稿与取证**（葛熠）。三份文档、报告、截图。
+
+一个值得记录的观察：**88/130 → 130/130 的 42 分全部集中在 `fork`/`wait`/`exit` 这一组交叉逻辑上**。
+"进 U 态 + 系统调用 + 打印"这条主干在 88 分时就已经是通的（8 个程序证明），
+剩下的失败全是三个模块的配合问题。这说明按"主干先通、再攻交叉"的顺序推进是对的。
+
+## 四、实验内容与实现
+
+> 本章要求实现的 10 处 `LAB5` 标记 + 2 处材料缺口（`print_pgdir`、`pmm_manager` 结构体）。
+
+### 功能模块一：用户态系统调用
+
+**负责人：** 2412799-葛熠
+
+**一、模块功能描述**
+
+把用户态通过 `ecall` 发起的请求接入内核，再把结果写回用户态寄存器。它有三层：
+
+| 层 | 位置 | 职责 |
+|---|---|---|
+| 异常入口 | `exception_handler` | 识别 `CAUSE_USER_ECALL`(0x8)，推进 `epc`，转交 `syscall()` |
+| 分发 | `syscall()` | 从 `current->tf` 取号与参数，查表调用，结果写回 `a0` |
+| 语义 | 9 个 `sys_*` | 把统一编号翻译成内核动作（`do_exit`/`do_fork`/…） |
+
+用户态与内核态的参数约定（由 `user/libs/syscall.c` 的内联汇编决定，不可改）：
+
+```
+a0 = 系统调用号   a1~a5 = 参数  →  ecall  →  返回值写回 a0
+```
+
+**二、实现**
+
+```c
+// kern/trap/trap.c
+case CAUSE_USER_ECALL:          // 0x8
+    tf->epc += 4;               // ecall 固定 4 字节，没有压缩形式
+    syscall();
+    break;
+
+// kern/syscall/syscall.c
+void syscall(void) {
+    struct trapframe *tf = current->tf;
+    uint64_t num = tf->gpr.a0;
+    uint64_t arg[5] = { tf->gpr.a1, tf->gpr.a2, tf->gpr.a3, tf->gpr.a4, tf->gpr.a5 };
+
+    if (num >= NUM_SYSCALLS || syscalls[num] == NULL) {
+        tf->gpr.a0 = -E_INVAL;
+        return;
+    }
+    tf->gpr.a0 = syscalls[num](arg);
+}
+```
+
+9 个 `sys_*` 中值得单独说的是 `sys_wait` 与 `sys_exec`：它们的参数来自用户态，
+**不能信任**，必须用 `user_mem_check()` 校验。
+
+**三、四个关键决策**
+
+1. **`epc += 4` 不能省，且这里可以写死 4。**
+   `ecall` 没有压缩形式（不像 `ebreak` 会被压成 2 字节 `c.ebreak`），所以不需要 lab3 的
+   `instruction_len()`。不推进的后果是 `sret` 回来再执行一次 `ecall`，死循环。
+   `tools/test_lab5.c` 直接把这条写成了断言：`assert(tf.epc == 0x1004)`。
+
+2. **分发表要查两条边界。**
+   `syscalls[]` 用指定初始化器（`[SYS_exit] = sys_exit`）填充，`SYS_clone(5)`~`SYS_gettime(17)`
+   之间、`SYS_mmap(20)`~`SYS_shmem(22)` 之间全是 `NULL`。
+   只查 `num >= NUM_SYSCALLS` 会跳到空指针；必须同时查 `syscalls[num] == NULL`。
+   测试里 `tf.gpr.a0 = 0`（号 0 未定义）后调一次，断言返回 `-E_INVAL`。
+
+3. **用户指针必须过 `user_mem_check`。**
+   `sys_wait` 的 `code_store` 是"内核往用户地址写"，要校验 `write=1`；
+   `sys_exec` 的 `name` 是"内核从用户地址读"，要按 VMA 逐段校验可读。
+   不校验的话，用户传一个内核地址进来，内核就会替它写内核内存。
+
+4. **`sys_pgdir` 依赖的 `print_pgdir()` 材料里没有实现。**
+   `pmm.h:52` 只给了声明。而 `user/pgdir.c` 的全部作用就是调它，
+   `grade.sh` 里 `pgdir` 那档要拿分。所以这个函数也得自己写（见下）。
+
+**四、`print_pgdir()` 与一个隐蔽的坑**
+
+我第一版是"三级一路下钻"，直接 `load access fault`（cause 5）死循环。
+根因是 **Sv39 允许大页**：一级表项若 R 或 X 置位就是叶子（1GiB gigapage），
+直接指向物理内存，**不再指向下一级页表**。`entry.S` 给内核建的就是一个 1GiB 叶子，
+把它当页表继续下钻，就把内核镜像当页表读，最后 `KADDR` 出一个未映射地址。
+
+修法是每级下钻前先判叶子：
+
+```c
+if (boot_pgdir_va[l1] & (PTE_R | PTE_X)) {   /* 1GiB 叶子，到此为止 */
+    ...打印并 continue...
+}
+/* 否则才是"页表的页表"，继续下钻 */
+```
+
+二级同理（2MiB megapage）。`get_pgtable_items()` 和 `perm2str()` 是框架给的两个 `static` 辅助函数，
+`print_pgdir` 必须写在 `pmm.c` 里才能直接复用。
+
+**五、测试覆盖说明**
+
+| 覆盖点 | 测试手段 | 结果 |
+|---|---|---|
+| `ecall` 识别 + `epc` 推进 | `[Test Syscall]`：`tf.cause=CAUSE_USER_ECALL`、`epc=0x1000` → 断言 `0x1004` | PASS |
+| `getpid` 分发正确 | 同上，断言 `a0 == current->pid` | PASS |
+| 非法号返回 `-E_INVAL` | `a0=0` 再调一次 | PASS |
+| `sys_putc` 链路 | `hello` 程序的 `Hello world!!.` / `I am process 2.` | PASS |
+| `sys_yield` | `yield` 程序 5 轮往返 | PASS |
+| `sys_pgdir` + `print_pgdir` | `pgdir` 程序（含内核 1GiB 大页） | PASS |
+
+### 功能模块二：创建并加载第一个用户进程
+
+**负责人：** 2412679-钟一成
+
+**一、模块功能描述**
+
+把系统从"只有内核线程在运行"推进到"第一个用户程序真正开始执行"。启动链：
+
+```
+init_main → kernel_thread(user_main) → user_main → kernel_execve
+          → do_execve → load_icode（装 ELF、建用户栈、设 trapframe）
+          → 伪造 trapframe + j __trapret → RESTORE_ALL → sret → 进 U 态
+init_main → do_wait(0, NULL) 挂起，等用户进程退出
+```
+
+**二、实现要点（详细实现见 `实验步骤.md` §7）**
+
+| 函数 | 一句话 |
+|---|---|
+| `alloc_proc` | 补 lab5 新字段：`exit_code`、`wait_state`、`cptr`/`yptr`/`optr` |
+| `kernel_thread` | 造 trapframe 模板：`epc=kernel_thread_entry`、`s0=fn`、`s1=arg`、`SPP=1`、`SPIE=1`、`SIE=0` |
+| `init_main` | 造 `user_main`，然后 `do_wait(0,NULL)` 循环等所有用户进程退出 |
+| `user_main` | `KERNEL_EXECVE2(TEST, TESTSTART, TESTSIZE)`（由 `make build-<prog>` 传入） |
+| `kernel_execve` | 做题眼：`do_execve` 之后伪造 trapframe，切 `satp`，`j __trapret` |
+| `do_execve` | 回收旧 mm（先 `mm_count_dec`）→ 新 mm + pgdir → `load_icode` → `mm_count_inc` |
+| `load_icode` | 解 ELF 逐段 `mm_map` + `pgdir_alloc_page` + `memcpy`；建用户栈**并分配栈页**；设 `tf` 三字段 |
+| `do_wait` | `pid<0` 直接 `-E_BAD_PROC`；遍历子进程链，ZOMBIE 回收，否则 `WT_CHILD` + `schedule()` |
+
+**三、`kernel_execve` 的三个坑（本章最值钱的调试经验）**
+
+指导书说"伪造一个 trapframe 放到内核栈顶再跳 `__trapret`"，但没说清三个细节，
+每一个都表现为"fault 在某个看似无关的函数里"：
+
+| 坑 | 现象 | 根因 | 修法 |
+|---|---|---|---|
+| 1 | `cause 0xf`（store page fault），`tval=0x7ffffee0` | `load_icode` 只建了栈 VMA，没分配栈页；本实验没有缺页处理 | VMA 之后逐页 `pgdir_alloc_page` |
+| 2 | fault 在 `memset`/`strchr` 附近，`sp` 仍是内核地址 | 拿 `current->tf->gpr.sp` 当栈指针——那个值已被 `load_icode` 改成 `USTACKTOP` | 用 `current->kstack + KSTACKSIZE` |
+| 3 | `cause 0xc`（instruction page fault），`tval = epc = 0x800020` | **`sret` 不切页表**，`satp` 还是 `boot_pgdir_pa` | `sret` 前手写 `satp` + `flush_tlb()` |
+
+坑 3 最能说明问题：`tval` 和 `epc` 都等于 ELF 入口地址 `0x800020`，
+看上去像"程序没装进去"，实际是"装了但没切页表"。
+
+**四、测试覆盖说明**
+
+`[Test Process Create] PASS`：断言 `current==idleproc`、`idleproc->pid==0`、`mm==NULL`、`tf==NULL`、
+`initproc->pid==1`、`initproc->parent==idleproc`、`context.ra/sp != 0`。
+
+用户程序侧：`hello`（最简）、`badsegment`（坏段）、`faultread`/`faultreadkernel`（非法访问不应 panic 内核）、
+`testbss`（bss 清零 + 越界写）、`pgdir`（打印页表）。
+
+### 功能模块三：复制用户进程
+
+**负责人：** 2412133-吕鹏哲
+
+**一、模块功能描述**
+
+把父进程的执行环境复制成一个新子进程：PCB、内核栈、trapframe、用户地址空间映像。
+
+| 函数 | 要点 |
+|---|---|
+| `copy_mm` | `CLONE_VM` → `mm_count_inc` 共享；否则 `mm_create` + `setup_pgdir` + `dup_mmap` |
+| `do_fork` | 用 `set_links` 维护 `cptr/yptr/optr` 进程树（不再裸 `list_add`） |
+| `dup_mmap` | `lock_mm` → 遍历 `from->mmap_list`，逐个 `mm_map` 建区间 + `copy_range` 复制页 → `unlock_mm` |
+| `copy_range` | 按 `PGSIZE` 步进：`get_pte(from)` 取源页 → `alloc_page` → `memcpy` → `page_insert(to,...)` |
+
+**二、实现要点**
+
+```c
+int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share) {
+    do {
+        pte_t *ptep = get_pte(from, start, 0);
+        if (ptep == NULL || (*ptep & PTE_V) == 0) { start += PGSIZE; continue; }  // 未触碰的栈页
+        struct Page *page = pte2page(*ptep);
+        struct Page *newpage = alloc_page();
+        memcpy(page2kva(newpage), page2kva(page), PGSIZE);
+        page_insert(to, newpage, start, (*ptep & PTE_USER) | PTE_V);
+        start += PGSIZE;
+    } while (start != 0 && start < end);
+    return 0;
+}
+```
+
+**三、两个关键决策**
+
+1. **栈也必须整段复制**。ucore 原版 `dup_mmap` 对 `VM_STACK` 的 VMA 只建区间、页按需缺页分配。
+   但本实验没有缺页处理（lab9 才做），所以栈页不复制，子进程一压栈就 fault。必须也复制。
+2. **权限位跟着 VMA 走**：`VM_READ→PTE_R`、`VM_WRITE→PTE_W`、`VM_EXEC→PTE_X`，且所有用户页都要 `PTE_U`。
+
+**四、测试覆盖说明**
+
+`badarg`（`fork ok.`）、`exit`（父子 + `waitpid`）、`spin`（`kill`）、`forktest`（连造 32 个子进程再逐个 wait）。
+
+### 功能模块四：退出 / 让出 / 终止
+
+**负责人：** 2412679-钟一成
+
+**一、模块功能描述与实现**
+
+| 函数 | 实现要点 |
+|---|---|
+| `do_exit` | ①`mm_count_dec` 归零才 `exit_mmap`+`put_pgdir`+`mm_destroy` ②`PF_EXITING` + `unhash_proc` ③子进程过继给 `initproc` ④`ZOMBIE`+`exit_code` ⑤唤醒 `WT_CHILD` 的父进程 ⑥`schedule()`（不返回） |
+| `do_yield` | 只 `current->need_resched = 1; return 0;`（**不调 `schedule()`**） |
+| `do_kill` | `pid<=0`→`-E_INVAL`；找不到→`-E_BAD_PROC`；`flags\|=PF_EXITING`，睡眠中就 `wakeup_proc` |
+
+**二、三个关键决策**
+
+1. **`do_exit` 不能释放自己的内核栈和 PCB**：进程还在用自己的内核栈跑，PCB 也还在被调度器引用。
+   这两样交给父进程的 `do_wait` 回收——这就是"僵尸态"存在的意义。
+2. **`mm` 引用计数必须先减**：`copy_mm` 里 `CLONE_VM` 和普通 fork 都做了 `mm_count_inc`，
+   所以退出时不能无条件 `exit_mmap`，否则共享地址空间的线程会互相踩。
+3. **`do_yield` 不能调 `schedule()`**：`test_lab5_process_control` 断言
+   `do_yield() == 0 && current->need_resched`，`schedule()` 会把 `need_resched` 清 0，断言直接挂。
+
+**三、测试覆盖说明**
+
+`[Test Process Control]`：`do_yield()` 返回 0 且 `need_resched` 为 1；`do_kill(-1) == -E_INVAL`；
+`do_wait(-1,NULL) == -E_BAD_PROC`。用户程序侧：`exit`、`spin`、`faultread`（用户态 fault 只杀进程不 panic 内核）。
+
+### 思考题
+
+#### 1. 用户程序是何时被预先加载到内存的？与常用 OS 的加载有何区别，原因是什么？
+
+（2412679 钟一成 · 详细答案见 `实验步骤.md` §15.1）
+
+#### 2. GDB 调试 `ecall` / `sret`（分支任务）
+
+（2412133 吕鹏哲 · 详细答案见 `实验步骤.md` §15.2）
+
+- 用户程序符号默认没加载，要 `add-symbol-file obj/__user_exit.out`
+- 观测 `ecall`：`b user/libs/syscall.c:18` → `si` 到 `ecall` → `x/7i $pc`
+- 观测 `sret`：让 ucore 停在 `__trapret` 的 `sret` 前，QEMU 侧 `Ctrl+C` 打断再下断点
+- TCG：QEMU 如何把 `ecall`/`sret` 翻译成 CSR 读写
+
+#### 3. `RESTORE_ALL` 双栈改造（技术说明）
+
+（2412799 葛熠 · 详细答案见 `实验步骤.md` §15.3 与 §5）
+
+lab3 的 `RESTORE_ALL` 只能在纯内核系统用。lab5 必须补 `SSTATUS_SPP` 判断：
+`SPP=0`（返回用户态）时，把"本次内核栈顶"写回 `sscratch`：
+
+```asm
+andi s0, s1, SSTATUS_SPP
+bnez s0, _restore_context
+addi s0, sp, 36*REGBYTES      # 跨过整个 trapframe = 内核栈顶
+csrw sscratch, s0
+_restore_context:
+```
+
+**为什么**：`SAVE_ALL` 在 U 态 trap 时用 `csrrw sp, sscratch, sp` 交换栈指针，
+`sscratch` 里存的必须是"下一次 trap 该用的内核栈顶"。不写回的话，
+第二次 trap 换到的是过期地址，内核栈立刻错乱。`hello` 里有多次 `sys_putc`，
+正好能在第二次系统调用时暴露。
+
+## 五、测试与验证
+
+### 5.1 运行结果（`make qemu`）
+
+```text
+  entry  0xc020004a (virtual)
+  etext  0xc0205632 (virtual)
+  edata  0xc028e128 (virtual)
+  end    0xc02925e0 (virtual)
+Kernel executable memory footprint: 586KB
+memory management: default_pmm_manager
+phys memory: [0x0000000080000000, 0x0000000088000000)
+npage: 0x88000
+free pages: 0x7b6d
+check_alloc_page() succeeded!
+check_pgdir() succeeded!
+check_boot_pgdir() succeeded!
+check_vma_struct() succeeded!
+check_vmm() succeeded.
+++ setup timer interrupts
+kernel_execve: pid = 2, name = "hello".
+Hello world!!.
+I am process 2.
+hello pass.
+init check memory pass.
+```
+
+逐段看：
+
+| 输出 | 说明 |
+|---|---|
+| `footprint: 586KB` | 比 lab4 的 54KB 大一个数量级，因为 13 个用户程序被**链接进内核镜像**（`--format=binary`） |
+| `free pages: 0x7b6d` | 比 lab4 少一些，多出来的是用户程序镜像 + 每进程 2 页内核栈 + 1 页页表 + 用户页 |
+| `check_*` 五行 | lab2 回填生效 |
+| `kernel_execve: pid = 2, name = "hello".` | `__KERNEL_EXECVE` 宏打印（`pid=2` 因为 0=idleproc、1=initproc） |
+| `Hello world!!.` / `I am process 2.` | **第一次真正进 U 态**，且 `sys_putc` 链路通 |
+| `hello pass.` | 用户程序自己打印 |
+| `init check memory pass.` | `init_main` 等到了所有用户进程退出，`do_wait` 回收完成 |
+
+### 5.2 自动评分（`make grade`）
+
+```text
+  -check result:                             OK
+  -check output:                             OK
+  ...（13 个用户程序 × 2 项，共 26 项全 OK）
+Total Score: 130/130
+```
+
+**满分是 130 不是 100**：`default_check` 每个程序给 7 分（业务字符串）+ 3 分（三条自检 + 基础串），
+13 个程序 × 10 = 130。
+
+| 类别 | 分值 | 覆盖 |
+|---|---|---|
+| 三个内置自检 | 每程序 3 分 | `[Test Process Create]` / `[Test Syscall]`（要求 `epc==0x1004`）/ `[Test Process Control]` |
+| 13 个用户程序 | 每程序 7 分 | 见下 |
+
+| 程序 | 验证的能力 |
+|---|---|
+| `badsegment` / `faultread` / `faultreadkernel` / `testbss` | 用户态非法内存访问只杀进程，**不能 panic 内核** |
+| `divzero` | RISC-V 除零不产生异常（商为 -1） |
+| `softint` | 软件中断分发 |
+| `hello` / `yield` / `pgdir` | 最简系统调用、`sys_yield` 往返、`sys_pgdir` |
+| `badarg` | 非法参数返回错误码而不是崩 |
+| `exit` / `spin` / `forktest` | `fork`/`wait`/`exit`/`kill` 的完整生命周期 |
+
+**过程时间线**：
+
+| 阶段 | 得分 | 说明 |
+|---|---|---|
+| 回填 + 模块一 + 打通进 U 态 | **88/130** | 8/13 程序通过；`hello`/`yield`/`pgdir`/`faultread` 等单线程语义全通 |
+| 修模块二/四 + 模块三完善 | **130/130** | fork/wait/exit 交叉逻辑修好，13/13 |
+
+### 5.3 一次"分数为零"的排查（写进报告因为踩得很有代表性）
+
+第一次跑 `make grade` 时**不报错但 0 分**、串口日志只有 OpenSBI banner。
+根因不是代码，而是 PATH 里的 `qemu-system-riscv64` 指向系统 QEMU 7.0，
+它不给 OpenSBI 传 `next_addr`，固件跳到 `0x0`。用 `which` + `--version` 确认 4.1.1 后正常。
+
+## 六、实验总结与收获
+
+### 6.1 本实验知识点与 OS 原理的对应
+
+| 实验里做的事 | OS 原理中的概念 | 关系说明 |
+|---|---|---|
+| `ecall` + `exception_handler` + `syscall` 分发 | 系统调用、特权级切换 | 用户态获取内核服务的唯一受控入口；真实内核也只在异常入口处做一次权限检查 |
+| `RESTORE_ALL` 用 `SPP` 判返回特权级 + 写回 `sscratch` | 内核栈/用户栈双栈、TSS 的现代等价物 | x86 用 TSS 自动切栈，RISC-V 只有一个 `sscratch` CSR，所以必须软件维护"下一个内核栈顶" |
+| `kernel_execve` 伪造 trapframe | 首次进入用户态 | "伪造一次中断返回"是把"内核线程"变成"用户进程"的通用技巧；Linux 的 `ret_from_fork` 思路相同 |
+| `load_icode` 解析 ELF 建 VMA | 程序装载、地址空间布局 | 真实 OS 从文件系统读 ELF，本实验从内核镜像里的符号读——这是最大差异（见思考题 1） |
+| `copy_mm` / `dup_mmap` / `copy_range` | `fork` 的地址空间复制 | 真内核用写时复制（COW）避免复制开销，本实验是真复制 |
+| `mm_count` + `lock_mm` | 地址空间共享、互斥 | 线程共享 mm、进程独占 mm，靠引用计数区分 |
+| `do_exit` 只释放用户空间、留僵尸态 | 进程终止与回收 | "谁能释放什么"取决于"谁还在用"；内核栈和 PCB 只能由父进程回收 |
+| `do_wait` 的 `WT_CHILD` 睡眠 | 阻塞、条件等待 | 与信号量的等待机制同构，只是等待条件变成"子进程变僵尸" |
+| 时钟中断里置 `need_resched` | 抢占式调度 | 这是"抢占"的来源：没有周期性时钟打断，U 态死循环永远交不出 CPU |
+| 用户态 fault 只 `PF_EXITING` 不 panic | 故障隔离 | 用户程序的错误不该杀死内核，这是"保护"的第一条意义 |
+
+### 6.2 OS 原理中重要但本实验未覆盖的知识点
+
+1. **按需分页与缺页异常**：本实验 `load_icode` 必须**一次性把所有页都分配好**（包括 1MB 用户栈），
+   因为没有缺页处理。真实 OS 只建 VMA，第一次访问才分配——这是内存效率上的数量级差异。lab9 才做。
+2. **写时复制（COW）**：`copy_range` 的 `share` 参数留了接口，但本实验走真复制。COW 是指导书的
+   big challenge，需要处理"只读共享 → 写时 fault → 复制 → 重试"的状态机。
+3. **文件系统与 `exec`**：本实验的用户程序被链接进内核镜像（`--format=binary`），
+   `exec` 只接受内存里的二进制。真实 `execve` 要从文件系统读、要支持 shebang、要传 argv/envp。
+4. **进程组、信号、会话**：`do_kill` 只是置一个标志，没有信号队列、没有信号处理函数、
+   没有 `SIGKILL` 与 `SIGTERM` 的区别。
+5. **调度算法**：本实验是 FIFO/Round-Robin，`runs` 只计数不做决策。优先级、stride、CFS 是 lab6。
+6. **多核与 IPI**：`current`/`proc_list` 只靠关中断保护，SMP 上不够；核间要靠 IPI 触发重调度。
+7. **内核栈溢出检测**：`kstack` 只有 8KB，溢出会静默踩坏相邻数据（继承自 Linux 的已知弱点）。
+
+### 6.3 AI 协作开发的经历
+
+1. **"看起来对"的代码要靠运行才能证伪**。`kernel_execve` 那三个坑（栈页没分配、
+   拿错栈指针、`sret` 不切页表）代码逻辑都读得通，只有真跑起来才暴露。
+   排查时最有用的不是读代码，而是读 trapframe：`cause` 告诉我们异常类型，
+   `epc`/`tval` 告诉我们出错地址——`tval == epc == 0x800020` 这个巧合直接指向了"没切页表"。
+2. **提示词要把"不可协商的约束"前置**。比如 `epc += 4`（不给就会死循环）、
+   `page_insert` 里 `page_ref_inc` 必须在处理旧映射之前、`do_yield` 不能调 `schedule()`
+   这些，写进 `[SPECIFICATION]` 就一次对，事后 debug 更贵。
+3. **先让 AI 读测试再写实现**。`tools/test_lab5.c` 和 `grade.sh` 里写死了评分口径
+   （`epc == 0x1004`、`do_wait(-1) == -E_BAD_PROC`、`memory management: default_pmm_manager`）。
+   先读这些，就避免了"实现对了但差一个字符串"的低级失分。
+4. **验证必须是可复现的命令**。报告里每个结论都来自实际执行的 `make grade`；
+   三个模块合入后由组长**清空重编、独立复跑**一次，确认不是"某人本机能过"。
+5. **AI 生成的东西要能说清"为什么"**。比如 `-O0` 编译用户程序这件事——它是为了保住
+   `divzero` 的语义（RISC-V 除零商为 -1，而 `-O2` 会把 `1/zero` 这种 UB 优化掉）。
+   如果只是"加了就过了"而说不清原因，答辩一问就露馅。
+
+## 七、附录：提交记录
+
+| 提交 | 内容 |
+|---|---|
+| `278f555` | 建 `lab5` 分支与工作树，放入 Lab5 材料，梳理实验内容与分工 |
+| `431d631` | 回填 lab2/3/4；`RESTORE_ALL` 双栈改造；功能模块一 + `print_pgdir`；打通首次进 U 态（88/130） |
+| `567eb19` | 记录 88/130 验收与首次进 U 态的四个坑 |
+| `53eff79` | 修复模块二/四（`mm_count` 引用计数、`do_wait` 参数校验、抢占、用户 fault 隔离、`-O0`），130/130 |
+| `3e4bb39` | 新增 §15 思考题（用户程序预加载） |
+
+**分工与实际交付**
+
+- [x] 功能模块一 系统调用（葛熠）→ `[Test Syscall] PASS`
+- [x] 功能模块二 用户进程启动链（钟一成）→ `[Test Process Create] PASS` + `hello` 等
+- [x] 功能模块三 进程复制（吕鹏哲）→ `badarg`/`forktest` PASS
+- [x] 功能模块四 退出/让出/终止（钟一成）→ `[Test Process Control] PASS` + `exit`/`spin`
+- [x] `RESTORE_ALL` 双栈改造 + `print_pgdir`（葛熠）
+- [x] lab2/3/4 回填 + 四处材料/工具链兼容修复（葛熠）
+- [x] `make grade` = **130/130**
+- [ ] 截图：`report/images/lab5_make_qemu.png`、`lab5_grade.png`
+- [ ] 分支任务 GDB（吕鹏哲）

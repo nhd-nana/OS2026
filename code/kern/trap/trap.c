@@ -141,7 +141,7 @@ instruction_len(uintptr_t epc) {
     return (head & 0x3) == 0x3 ? 4 : 2;
 }
 
-//lab5 function1 YOUR CODE update exception_handler
+//lab5 function1 2412799 update exception_handler
 //lab5 function1 2412799
 /* 异常处理：非法指令与断点必须推进 sepc，否则 sret 回来又执行同一条。
  * lab5 新增 CAUSE_USER_ECALL：用户态发起系统调用，直接转交 syscall()。 */
