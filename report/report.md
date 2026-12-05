@@ -259,6 +259,10 @@ init_main → do_wait(0, NULL) 挂起，等用户进程退出
 用户程序侧：`hello`（最简）、`badsegment`（坏段）、`faultread`/`faultreadkernel`（非法访问不应 panic 内核）、
 `testbss`（bss 清零 + 越界写）、`pgdir`（打印页表）。
 
+**实测**：本模块修复后，依赖它的 `exit`、`forktest`、`badarg` 三个用例由 FAIL 转 PASS
+（总分 88/130 → 130/130）；其中 `exit`/`forktest` 原来崩在 `do_exit` 的 `mm_count` 断言上，
+`badarg` 崩在 `do_wait(-1)` 的返回值语义上，都与本模块直接相关。
+
 ### 功能模块三：复制用户进程
 
 **负责人：** 2412133-吕鹏哲
@@ -366,7 +370,36 @@ do {
 3. **`do_yield` 不能调 `schedule()`**：`test_lab5_process_control` 断言
    `do_yield() == 0 && current->need_resched`，`schedule()` 会把 `need_resched` 清 0，断言直接挂。
 
-**三、测试覆盖说明**
+**三、进程树与僵尸态的完整时序**
+
+进程之间的关系不是裸链表，而是 `cptr`（第一个子）/`yptr`（下一个兄弟）/`optr`（上一个兄弟）三根指针
+构成的树，`do_fork` 里用框架给的 `set_links` 挂接，`do_exit`/`do_wait` 里用 `remove_links` 摘除。
+
+一次"子进程退出 + 父进程回收"的完整时序：
+
+```
+子进程 exit(code) → sys_exit → do_exit(code)
+   ├─ mm_count_dec 归零 → 释放自己的用户地址空间
+   ├─ flags |= PF_EXITING，unhash_proc（从 pid 哈希摘除，find_proc 再也找不到它）
+   ├─ 自己的子进程过继给 initproc（改 parent/yptr/optr，不能留孤儿）
+   ├─ state = PROC_ZOMBIE，exit_code = code      ← 此时 PCB 还在，栈也还在
+   ├─ 父进程若在 wait_state == WT_CHILD → wakeup_proc(父)
+   └─ schedule()，永不返回
+父进程（之前睡在 do_wait 里）被唤醒 → 重新扫描 cptr 链
+   ├─ 发现该子进程是 ZOMBIE → 取 exit_code 写回用户指针
+   ├─ put_kstack + remove_links + kfree            ← 内核栈和 PCB 在这里才真正释放
+   └─ do_wait 返回 0
+```
+
+两个"为什么"：
+
+1. **为什么退出时不自己释放栈和 PCB**：它还在用内核栈跑 `do_exit` 的代码，PCB 也还被调度器引用；
+   只能等父进程在**另一个进程的上下文**里回收。这就是僵尸态存在的意义——"人已经死了，尸体还占着地方，
+   等家属来收"。
+2. **为什么要过继子进程**：父进程死了，它的子进程如果还挂着原来的 `parent`，退出时就没人 `wait`，
+   PCB 永远不释放。过继给 `initproc` 后，由 `init_main` 的 `while (do_wait(0,NULL)==0)` 兜底回收。
+
+**四、测试覆盖说明**
 
 `[Test Process Control]`：`do_yield()` 返回 0 且 `need_resched` 为 1；`do_kill(-1) == -E_INVAL`；
 `do_wait(-1,NULL) == -E_BAD_PROC`。用户程序侧：`exit`、`spin`、`faultread`（用户态 fault 只杀进程不 panic 内核）。
