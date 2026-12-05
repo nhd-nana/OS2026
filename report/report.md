@@ -230,6 +230,11 @@ init_main → do_wait(0, NULL) 挂起，等用户进程退出
 |---|---|
 | `alloc_proc` | 补 lab5 新字段：`exit_code`、`wait_state`、`cptr`/`yptr`/`optr` |
 | `kernel_thread` | 造 trapframe 模板：`epc=kernel_thread_entry`、`s0=fn`、`s1=arg`、`SPP=1`、`SPIE=1`、`SIE=0` |
+
+> 为什么这里是 `SPIE=1`：`sret` 会把 `SIE ← SPIE`，所以要让新线程一跑起来中断就是开的，
+> 必须在构造 trapframe 时**主动置 `SPIE=1`**。这与 `sret` 之后 `SPIE ← 0` 并不矛盾——
+> 前者是软件在造现场，后者是硬件在返回时按规范清零（QEMU `op_helper.c:96`
+> `set_field(mstatus, MSTATUS_SPIE, 0)`）。
 | `init_main` | 造 `user_main`，然后 `do_wait(0,NULL)` 循环等所有用户进程退出 |
 | `user_main` | `KERNEL_EXECVE2(TEST, TESTSTART, TESTSIZE)`（由 `make build-<prog>` 传入） |
 | `kernel_execve` | 做题眼：`do_execve` 之后伪造 trapframe，切 `satp`，`j __trapret` |
@@ -467,7 +472,7 @@ do {
   把"待处理异常"标志挂起；真正切特权级的是主循环随后调的 `riscv_cpu_do_interrupt`：写
   `scause=8`、`sepc=pc`、`SPP=U`、`SIE=0`，`pc=stvec`，再 `set_mode(S)`。
 - `sret` → `trans_sret` 生成 `helper_sret`：读 `sepc`、`SPP`，执行 `SIE ← SPIE`、
-  **`SPIE ← 1`（置位，不是清零）**、`SPP ← 0(U)`，`set_mode(旧SPP)` 切回 U，返回 `sepc`。
+  **`SPIE ← 0`（清零）**、`SPP ← 0(U)`，`set_mode(旧SPP)` 切回 U，返回 `sepc`。
 
 一句话：ecall/sret 在 QEMU 里不是黑盒，而是"指令 → TCG helper 调用 → 改几个 CSR 字段 + 改
 `env->priv`"。这也正是 lab2"双重 GDB"能观测地址翻译的原因——QEMU 一切行为最终都落在可下断点的
