@@ -520,6 +520,8 @@ hello pass.
 init check memory pass.
 ```
 
+![lab5 make qemu：check 全过 → kernel_execve → 用户程序 hello → init check memory pass](images/lab5_make_qemu.png)
+
 逐段看：
 
 | 输出 | 说明 |
@@ -540,6 +542,8 @@ init check memory pass.
   ...（13 个用户程序 × 2 项，共 26 项全 OK）
 Total Score: 130/130
 ```
+
+![lab5 make grade：13 个用户程序 × (result + output) 全 OK，Total Score 130/130](images/lab5_grade.png)
 
 **满分是 130 不是 100**：`default_check` 每个程序给 7 分（业务字符串）+ 3 分（三条自检 + 基础串），
 13 个程序 × 10 = 130。
@@ -643,5 +647,5 @@ Total Score: 130/130
 - [x] `RESTORE_ALL` 双栈改造 + `print_pgdir`（葛熠）
 - [x] lab2/3/4 回填 + 四处材料/工具链兼容修复（葛熠）
 - [x] `make grade` = **130/130**
-- [ ] 截图：`report/images/lab5_make_qemu.png`、`lab5_grade.png`
+- [x] 截图：`report/images/lab5_make_qemu.png`、`report/images/lab5_grade.png`（已随报告提交）
 - [x] 分支任务 GDB（吕鹏哲）→ GDB 观测 ecall/sret 特权级往返 + 读 QEMU 源码讲 TCG
