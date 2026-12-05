@@ -751,13 +751,28 @@ do_execve(const char *name, size_t len, unsigned char *binary, size_t size)
     return 0;
 
 bad_load:
+    /* load_icode 失败：新 mm 已建好、可能装了一半的页，要按"从里到外"拆干净 */
     current->mm = NULL;
     current->pgdir = 0;
-    exit_mmap(mm);
+    if (mm->pgdir != NULL)
+    {
+        exit_mmap(mm);      /* ① 清 PTE、还用户物理页 */
+        put_pgdir(mm);      /* ② 还页表根那一页 */
+    }
+    mm_destroy(mm);         /* ③ 还 mm_struct 与所有 vma_struct */
+    return -E_INVAL;
+
 bad_pgdir:
-    put_pgdir(mm);
-bad_mm:
+    /* setup_pgdir 失败：mm 有，但页表根可能压根没分配成功 */
+    if (mm->pgdir != NULL)
+    {
+        put_pgdir(mm);
+    }
     mm_destroy(mm);
+    return -E_INVAL;
+
+bad_mm:
+    /* mm_create 失败：mm 为 NULL，没有可清理的东西 */
     return -E_INVAL;
 }
 
