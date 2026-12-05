@@ -466,8 +466,8 @@ do {
 - `ecall` → `trans_ecall` 只生成 `generate_exception(U_ECALL)`，即调用 `helper_raise_exception`
   把"待处理异常"标志挂起；真正切特权级的是主循环随后调的 `riscv_cpu_do_interrupt`：写
   `scause=8`、`sepc=pc`、`SPP=U`、`SIE=0`，`pc=stvec`，再 `set_mode(S)`。
-- `sret` → `trans_sret` 生成 `helper_sret`：读 `sepc`、`SPP`，恢复 `SIE=SPIE`、清 `SPIE`、`SPP=U`，
-  `set_mode(旧SPP)` 切回 U，返回 `sepc`。
+- `sret` → `trans_sret` 生成 `helper_sret`：读 `sepc`、`SPP`，执行 `SIE ← SPIE`、
+  **`SPIE ← 1`（置位，不是清零）**、`SPP ← 0(U)`，`set_mode(旧SPP)` 切回 U，返回 `sepc`。
 
 一句话：ecall/sret 在 QEMU 里不是黑盒，而是"指令 → TCG helper 调用 → 改几个 CSR 字段 + 改
 `env->priv`"。这也正是 lab2"双重 GDB"能观测地址翻译的原因——QEMU 一切行为最终都落在可下断点的
@@ -629,6 +629,10 @@ Total Score: 130/130
 | `567eb19` | 记录 88/130 验收与首次进 U 态的四个坑 |
 | `53eff79` | 修复模块二/四（`mm_count` 引用计数、`do_wait` 参数校验、抢占、用户 fault 隔离、`-O0`），130/130 |
 | `3e4bb39` | 新增 §15 思考题（用户程序预加载） |
+| `41ac1c8` | 建 `report/` 框架（`report.md`/`prompt.md`），补 §15.3，`YOUR CODE` 换学号，记录 130/130 独立复验 |
+| `cac2759` | 吕鹏哲补模块三复核（`copy_range` 共享分支引用计数）与 GDB 分支任务 |
+| `f29a514` | 补全报告思考题 1（用户程序何时被预加载） |
+| `9736be6` | 补深报告模块四（进程树与僵尸态时序）与模块二实测 |
 
 **分工与实际交付**
 
