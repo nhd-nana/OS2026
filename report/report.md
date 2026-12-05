@@ -502,7 +502,7 @@ _restore_context:
   etext  0xc0205632 (virtual)
   edata  0xc028e128 (virtual)
   end    0xc02925e0 (virtual)
-Kernel executable memory footprint: 586KB
+Kernel executable memory footprint: 585KB
 memory management: default_pmm_manager
 phys memory: [0x0000000080000000, 0x0000000088000000)
 npage: 0x88000
@@ -526,7 +526,7 @@ init check memory pass.
 
 | 输出 | 说明 |
 |---|---|
-| `footprint: 586KB` | 比 lab4 的 54KB 大一个数量级，因为 13 个用户程序被**链接进内核镜像**（`--format=binary`） |
+| `footprint: 585KB` | 比 lab4 的 54KB 大一个数量级，因为 13 个用户程序被**链接进内核镜像**（`--format=binary`） |
 | `free pages: 0x7b6d` | 比 lab4 少一些，多出来的是用户程序镜像 + 每进程 2 页内核栈 + 1 页页表 + 用户页 |
 | `check_*` 五行 | lab2 回填生效 |
 | `kernel_execve: pid = 2, name = "hello".` | `__KERNEL_EXECVE` 宏打印（`pid=2` 因为 0=idleproc、1=initproc） |
