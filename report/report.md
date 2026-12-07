@@ -499,6 +499,8 @@ for (struct proc_struct *p = current->cptr; p != NULL; p = p->yptr)   // ❌ 只
 `env->priv`"。这也正是 lab2"双重 GDB"能观测地址翻译的原因——QEMU 一切行为最终都落在可下断点的
 C 函数上。
 
+> 本思考题对应分支任务的**实际操作步骤**见 §5.4。
+
 #### 3. `RESTORE_ALL` 双栈改造（技术说明）
 
 （2412799 葛熠 · 详细答案见 `实验步骤.md` §15.3 与 §5）
@@ -601,6 +603,96 @@ Total Score: 130/130
 根因不是代码，而是 PATH 里的 `qemu-system-riscv64` 指向系统 QEMU 7.0，
 它不给 OpenSBI 传 `next_addr`，固件跳到 `0x0`。用 `which` + `--version` 确认 4.1.1 后正常。
 
+### 5.4 GDB 单步观测 `ecall` / `sret`（分支任务，实测）
+
+**负责人：** 2412133-吕鹏哲
+
+分支任务要求用 GDB 把一次系统调用的特权级往返钉住。下面以 `exit` 程序实测：
+`cprintf` 每打一个字符调一次 `sys_putc`，所以我们抓的其实是**打印输出里的某一次 `ecall`**，
+它足以说明"用户态 → 内核态 → 用户态"的完整闭环。
+
+**操作流程（两个终端，都在 `code/` 下）**
+
+终端 A——先编出要对齐的程序，再起 QEMU（`-s -S`：开 gdbstub 端口 1234，暂停在第一条指令）：
+
+```bash
+export PATH=$HOME/opt/qemu-4.1.1/bin:$HOME/opt/riscv-elf-toolchains-gcc15/bin:$HOME/opt/riscv-elf-toolchains-gcc13/riscv/bin:$PATH
+make build-exit     # 内核里装的是 exit，必须与下面 make gdb 的 UPROG 一致
+make debug
+```
+
+终端 B——连接 gdb（`make gdb` 已自动 `add-symbol-file` 用户符号）：
+
+```bash
+make gdb UPROG=exit
+```
+
+**第一步：先抄准 `ecall` / `sret` 的地址**（每次改代码都要重抄，不要照搬数字）：
+
+```bash
+riscv64-unknown-elf-objdump -d obj/__user_exit.out | sed -n '/<syscall>:/,/^$/p' | grep ecall
+riscv64-unknown-elf-objdump -d bin/kernel | sed -n '/<__trapret>:/,/^$/p' | tail -3
+```
+
+![objdump 定位 ecall / sret 的精确地址](images/lab5_gdb_addr.png)
+
+本构建测得 **`ecall = 0x8001e0`**、**`sret = 0xffffffffc0200dd2`**。
+
+**第二步：gdb 里一条一条敲**。关键顺序是——**先 `break trap` 停在内核、等用户页表建好，再按地址下用户断点**：
+
+```gdb
+break trap                 # ① 先停在内核，等用户页表建好（否则 0x8001e0 此刻不可读）
+continue
+delete 1
+break *0x8001e0            # ② 按地址下用户断点（不按行号）
+continue
+info registers pc a0 sp    # → pc=0x8001e0  a0=0x1e(30=SYS_putc)  sp=0x7ffffdc0
+x/3i $pc                   # → 确认就是 ecall
+si                         # ③ 单步 ecall
+info registers pc sp       # → pc=0xffffffffc0200d10  sp=0xffffffffc0499000（已换内核栈）
+
+break *0xffffffffc0200dd2  # ④ sret
+continue
+info registers pc sp       # → sp 已恢复成 0x7ffffdc0（用户栈）
+si
+info registers pc sp       # → pc=0x8001e4（ecall+4，因为 tf->epc += 4）
+```
+
+**实测快照（`ecall` 半程：用户态 → 内核态）：**
+
+![GDB 单步观测 ecall：用户态 → 内核态](images/lab5_gdb_ecall.png)
+
+**实测快照（`sret` 半程：内核态 → 用户态）：**
+
+![GDB 单步观测 sret：内核态 → 用户态](images/lab5_gdb_sret.png)
+
+**四个关键快照**（地址会随代码变动，但"低→高→低 + 栈换"的形态不变）：
+
+| 阶段 | pc | sp | 说明 |
+|---|---|---|---|
+| ① `ecall` 前 | `0x8001e0`（用户低地址） | `0x7ffffdc0`（用户栈） | `a0=0x1e=30=SYS_putc` |
+| ② `ecall` 后（`si` 一次） | `0xffffffffc0200d10`（内核高地址） | `0xffffffffc0499000`（内核栈） | `SAVE_ALL` 的 `csrrw sp, sscratch, sp` 换栈 |
+| ③ `sret` 前 | `0xffffffffc0200dd2` | `0x7ffffdc0`（已恢复） | `RESTORE_ALL` 已把 `sp` 恢复成用户栈 |
+| ④ `sret` 后（`si` 一次） | `0x8001e4`（=`ecall`+4） | `0x7ffffdc0` | 回到用户态下一条指令 |
+
+**怎么看懂这一屏（五条注释）：**
+
+1. **地址本身就能看穿特权级**：用户态 `pc` 是低地址 `0x0000000000800xxx`，内核态是 Sv39 高地址
+   `0xffffffffc020xxxx`。一次 `si` 从低跳到高——这就是"`ecall` 切特权级"最直观的证据。
+2. **栈跟着换**：`sp` 从 `0x7ffffdc0`（贴着 `USTACKTOP 0x80000000`）变成 `0xffffffffc0499000`
+   （内核栈），是 `__alltraps` 里 `csrrw sp, sscratch, sp` 干的。
+3. **`sret` 回的是 `ecall+4` 而不是 `ecall`**：靠内核在 `exception_handler` 里 `tf->epc += 4` 推进，
+   否则 `sret` 回来再执行一次 `ecall` 死循环。这是 RISC-V 与 x86"压入返回地址"习惯的差异。
+4. **为什么不能按行号下断**：`break user/libs/syscall.c:18` 会落到 `0x8001e8`（`ecall` 后面两条的 `lw`），
+   因为 `ecall` 藏在内联汇编字符串里、行号映射对不齐，必须按 objdump 出来的地址下断。
+5. **为什么先 `break trap`**：QEMU `-S` 停住时用户页表还没建，`0x8001e0` 此刻读出来是非法指令，
+   直接下断可能永不命中。先停在内核、`continue` 让内核建好页表，再下用户断点才稳。
+
+> 注：本次实测的 `sp` 内核栈值为 `0xffffffffc0499000`（`实验步骤.md` §12 记录的是 `0xffffffffc0495000`），
+> 差异来自不同构建下 `alloc_pages` 分给该进程内核栈的物理页不同；`pc` 的四个关键地址
+> （`0x8001e0` / `0xffffffffc0200d10` / `0xffffffffc0200dd2` / `0x8001e4`）与本构建一致。
+> 快照是用 `riscv64-unknown-elf-gdb -batch -x` 把上述逐条命令一次性回放得到的，命令与逐条手敲完全等价。
+
 ## 六、实验总结与收获
 
 ### 6.1 本实验知识点与 OS 原理的对应
@@ -673,5 +765,5 @@ Total Score: 130/130
 - [x] `RESTORE_ALL` 双栈改造 + `print_pgdir`（葛熠）
 - [x] lab2/3/4 回填 + 四处材料/工具链兼容修复（葛熠）
 - [x] `make grade` = **130/130**
-- [x] 截图：`report/images/lab5_make_qemu.png`、`report/images/lab5_grade.png`（已随报告提交）
+- [x] 截图：`report/images/lab5_make_qemu.png`、`report/images/lab5_grade.png`、`report/images/lab5_gdb_addr.png`、`report/images/lab5_gdb_ecall.png`、`report/images/lab5_gdb_sret.png`（已随报告提交）
 - [x] 分支任务 GDB（吕鹏哲）→ GDB 观测 ecall/sret 特权级往返 + 读 QEMU 源码讲 TCG
