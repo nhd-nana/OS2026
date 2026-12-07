@@ -531,7 +531,9 @@ do_exit(int error_code)
         struct proc_struct *child = proc->cptr, *next;
         while (child != NULL)
         {
-            next = child->yptr;
+            /* cptr 指向【最小】的孩子（链尾，其 yptr==NULL），
+             * 所以要沿 optr（哥哥方向）遍历，才能搬走全部孩子 */
+            next = child->optr;
             child->parent = initproc;
             child->optr = initproc->cptr;
             child->yptr = NULL;
@@ -883,8 +885,10 @@ do_wait(int pid, int *code_store)
 
     while (1)
     {
-        /* 找出符合条件的子进程 */
-        for (struct proc_struct *p = proc->cptr; p != NULL; p = p->yptr)
+        /* 找出符合条件的子进程。
+         * cptr 指向【最小】的孩子（其 yptr==NULL），所以沿 optr（哥哥方向）
+         * 才能遍历全部孩子；用 yptr 只能看到最新的那一个。 */
+        for (struct proc_struct *p = proc->cptr; p != NULL; p = p->optr)
         {
             if (pid > 0 && p->pid != pid)
             {
