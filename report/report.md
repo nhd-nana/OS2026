@@ -231,16 +231,17 @@ init_main → do_wait(0, NULL) 挂起，等用户进程退出
 | `alloc_proc` | 补 lab5 新字段：`exit_code`、`wait_state`、`cptr`/`yptr`/`optr` |
 | `kernel_thread` | 造 trapframe 模板：`epc=kernel_thread_entry`、`s0=fn`、`s1=arg`、`SPP=1`、`SPIE=1`、`SIE=0` |
 
-> 为什么这里是 `SPIE=1`：`sret` 会把 `SIE ← SPIE`，所以要让新线程一跑起来中断就是开的，
-> 必须在构造 trapframe 时**主动置 `SPIE=1`**。这与 `sret` 之后 `SPIE ← 0` 并不矛盾——
-> 前者是软件在造现场，后者是硬件在返回时按规范清零（QEMU `op_helper.c:96`
-> `set_field(mstatus, MSTATUS_SPIE, 0)`）。
 | `init_main` | 造 `user_main`，然后 `do_wait(0,NULL)` 循环等所有用户进程退出 |
 | `user_main` | `KERNEL_EXECVE2(TEST, TESTSTART, TESTSIZE)`（由 `make build-<prog>` 传入） |
 | `kernel_execve` | 做题眼：`do_execve` 之后伪造 trapframe，切 `satp`，`j __trapret` |
 | `do_execve` | 回收旧 mm（先 `mm_count_dec`）→ 新 mm + pgdir → `load_icode` → `mm_count_inc` |
 | `load_icode` | 解 ELF 逐段 `mm_map` + `pgdir_alloc_page` + `memcpy`；建用户栈**并分配栈页**；设 `tf` 三字段 |
 | `do_wait` | `pid<0` 直接 `-E_BAD_PROC`；遍历子进程链，ZOMBIE 回收，否则 `WT_CHILD` + `schedule()` |
+
+> **为什么模板里是 `SPIE=1`**：`sret` 会做 `SIE ← SPIE`，要让新线程一跑起来中断就是开的，
+> 造现场时必须**主动置 `SPIE=1`**。这与"`sret` 之后 `SPIE ← 0`"并不矛盾——
+> 前者是软件构造 trapframe，后者是硬件返回时按实现清零
+> （QEMU 4.1.1 `target/riscv/op_helper.c` 的 `helper_sret`：`set_field(mstatus, MSTATUS_SPIE, 0)`）。
 
 **三、`kernel_execve` 的三个坑（本章最值钱的调试经验）**
 
