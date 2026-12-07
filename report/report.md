@@ -378,8 +378,28 @@ do {
 
 **三、进程树与僵尸态的完整时序**
 
-进程之间的关系不是裸链表，而是 `cptr`（第一个子）/`yptr`（下一个兄弟）/`optr`（上一个兄弟）三根指针
-构成的树，`do_fork` 里用框架给的 `set_links` 挂接，`do_exit`/`do_wait` 里用 `remove_links` 摘除。
+进程之间的关系不是裸链表，而是 `cptr`/`yptr`/`optr` 三根指针构成的树。
+**方向必须记准**（`proc.c` 顶部有官方注释）：
+
+| 指针 | 含义 |
+|---|---|
+| `cptr` | 父进程的"孩子链"入口，指向**最小**的孩子（`set_links` 每次都把它改指向新孩子） |
+| `yptr` | 指向**弟弟**（比我小） |
+| `optr` | 指向**哥哥**（比我大） |
+
+所以 `cptr` 指向的那个孩子 `yptr == NULL`，**遍历孩子必须沿 `optr` 走**：
+
+```c
+for (struct proc_struct *p = current->cptr; p != NULL; p = p->optr)   // ✅
+for (struct proc_struct *p = current->cptr; p != NULL; p = p->yptr)   // ❌ 只看到一个
+```
+
+这一处我们最初写错了（`do_wait` 与 `do_exit` 的过继循环都用了 `yptr`），
+表现是"哥哥是僵尸、弟弟还活着时漏收"以及"只过继一个孩子"。
+钟一成用临时测试程序实测定位后修正（`dc77cea`）：修复前 `ZZ FAIL: cannot reap older zombie`，
+修复后 `reap older zombie first, code=17`。标准 ucore 的 `do_wait` 同样沿 `optr` 遍历。
+
+`do_fork` 里用框架给的 `set_links` 挂接，`do_exit`/`do_wait` 里用 `remove_links` 摘除。
 
 一次"子进程退出 + 父进程回收"的完整时序：
 
@@ -387,7 +407,7 @@ do {
 子进程 exit(code) → sys_exit → do_exit(code)
    ├─ mm_count_dec 归零 → 释放自己的用户地址空间
    ├─ flags |= PF_EXITING，unhash_proc（从 pid 哈希摘除，find_proc 再也找不到它）
-   ├─ 自己的子进程过继给 initproc（改 parent/yptr/optr，不能留孤儿）
+   ├─ 自己的子进程过继给 initproc（改 parent/yptr/optr，沿 optr 遍历，不能留孤儿）
    ├─ state = PROC_ZOMBIE，exit_code = code      ← 此时 PCB 还在，栈也还在
    ├─ 父进程若在 wait_state == WT_CHILD → wakeup_proc(父)
    └─ schedule()，永不返回
