@@ -237,11 +237,19 @@ debug: $(UCOREIMG) $(SWAPIMG) $(SFSIMG)
 		-device loader,file=$(UCOREIMG),addr=0x80200000\
 		-s -S
 
+# gdb: 连上 QEMU 的 gdbstub。
+# -ex 'file bin/kernel'      先确定"当前文件"是内核（否则 add-symbol-file 会以空的
+#                            .text 段为基准，用户符号的地址会被算错）
+# -ex 'add-symbol-file ...'  用户程序符号必须单独加载，内核符号表里没有它
+# 用 UPROG 指定要调试的用户程序（默认 exit）：
+#   make gdb UPROG=hello
+UPROG ?= exit
 gdb:
 	riscv64-unknown-elf-gdb \
     -ex 'file bin/kernel' \
     -ex 'set arch riscv:rv64' \
-    -ex 'target remote localhost:1234'
+    -ex 'target remote localhost:1234' \
+    -ex 'add-symbol-file obj/__user_$(UPROG).out'
 
 spike: $(UCOREIMG)
 	$(V)$(SPIKE) $(UCOREIMG)
