@@ -51,6 +51,9 @@
 
 
 #define PHYSICAL_MEMORY_OFFSET 0xFFFFFFFF40000000
+
+// lab6 补齐：物理地址上界（DRAM_BASE + 允许的最大物理内存）
+#define PHYSICAL_MEMORY_END         0x88000000
 /* *
  * Virtual page table. Entry PDX[VPT] in the PD (Page Directory) contains
  * a pointer to the page directory itself, thereby turning the PD into a page

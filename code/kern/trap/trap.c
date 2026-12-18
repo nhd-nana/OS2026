@@ -95,12 +95,80 @@ void print_regs(struct pushregs *gpr)
 
 extern struct mm_struct *check_mm_struct;
 
-//lab6 function1-2 YOUR CODE update interrupt_handler
+//lab6 function1-2 2412799: 时钟节拍交给调度类，不再硬编码 need_resched
+/* 中断处理：按中断号分发。
+ * scause 最高位为 1 才是"中断"，中断号在低位，所以比较前必须掩掉 bit63。 */
+void interrupt_handler(struct trapframe *tf) {
+    uintptr_t cause = tf->cause & ~((uintptr_t)1 << 63);
+
+    switch (cause) {
+        case IRQ_S_TIMER:
+            /* sbi_set_timer 是一次性闹钟：不重装，下一次中断永远不会再来 */
+            clock_set_next_event();
+            ticks++;
+            /* lab6：把节拍交给当前调度类。
+             * RR_proc_tick / stride_proc_tick 负责扣时间片并在耗尽时置 need_resched；
+             * 中断处理本身不知道用的是哪种调度算法 —— 这是解耦的关键。
+             * sched_class_proc_tick 内部对 idleproc 有特殊处理（直接置 need_resched）。 */
+            if (current != NULL) {
+                sched_class_proc_tick(current);
+            }
+            /* 注意：这里故意不调用 print_ticks()。
+             * 它在 DEBUG_GRADE 下会 panic("EOT")（每 100 tick 一次 = 1 秒），
+             * 而 priority 程序要跑 2 秒（MAX_TIME=2000），
+             * 提前 panic 会导致 "all user-mode processes have quit." 永远打不出来。
+             * lab3/lab4/lab5 的 ticks 打印需求在 lab6 里已被调度测试取代。 */
+            break;
+        case IRQ_S_SOFT:
+            cprintf("Supervisor software interrupt\n");
+            break;
+        case IRQ_S_EXT:
+            cprintf("Supervisor external interrupt\n");
+            break;
+        default:
+            cprintf("Unknown interrupt: cause %d\n", (int)cause);
+            print_trapframe(tf);
+            break;
+    }
+}
 
 void kernel_execve_ret(struct trapframe *tf, uintptr_t kstacktop);
 
 
 //lab5 请补充你在lab5中的代码
+//lab5 2412799: 异常处理（含 lab3 的非法指令/断点 + lab5 的 USER_ECALL）
+
+/* RISC-V 指令长度编码：低 2 位为 0b11 是 32 位指令，否则是 16 位压缩指令。 */
+static size_t
+instruction_len(uintptr_t epc) {
+    uint16_t head = *(volatile uint16_t *)epc;
+    return (head & 0x3) == 0x3 ? 4 : 2;
+}
+
+void exception_handler(struct trapframe *tf) {
+    switch (tf->cause) {
+        case CAUSE_ILLEGAL_INSTRUCTION:
+            cprintf("Illegal instruction at 0x%016lx\n", tf->epc);
+            tf->epc += instruction_len(tf->epc);
+            break;
+        case CAUSE_BREAKPOINT:
+            cprintf("Breakpoint at 0x%016lx\n", tf->epc);
+            tf->epc += instruction_len(tf->epc);
+            break;
+        case CAUSE_USER_ECALL:
+            /* ecall 固定 4 字节（无压缩形式），可写死 +4；不推进会死循环 */
+            tf->epc += 4;
+            syscall();
+            break;
+        default:
+            /* 用户态非法访问：本实验无缺页处理，只能杀进程，不能 panic 内核 */
+            if (!trap_in_kernel(tf)) {
+                current->flags |= PF_EXITING;
+            }
+            print_trapframe(tf);
+            break;
+    }
+}
 
 
 static inline void trap_dispatch(struct trapframe *tf)

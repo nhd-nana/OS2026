@@ -37,6 +37,8 @@ CFLAGS  := -mcmodel=medany -O2 -std=gnu99 -Wno-unused
 CFLAGS	+= -fno-builtin -Wall -nostdinc $(DEFS)
 CFLAGS	+= -fno-stack-protector -ffunction-sections -fdata-sections
 CFLAGS	+= -g
+# GCC 14: -Wint-conversion / -Wincompatible-pointer-types default to error
+CFLAGS	+= -Wno-int-conversion -Wno-incompatible-pointer-types
 CTYPE	:= c S
 
 LD      := $(GCCPREFIX)ld
@@ -110,6 +112,8 @@ USRCDIR		+= user
 ULIBDIR		+= user/libs
 
 UCFLAGS		+= $(addprefix -I,$(UINCLUDE))
+# -O0 for user programs: divzero relies on a real division instruction
+UCFLAGS		+= -O0
 USER_BINS	:=
 
 $(call add_files_cc,$(call listf_cc,$(ULIBDIR)),ulibs,$(UCFLAGS))
@@ -230,11 +234,13 @@ debug: $(UCOREIMG) $(SWAPIMG) $(SFSIMG)
 		-device loader,file=$(UCOREIMG),addr=0x80200000\
 		-s -S
 
+UPROG ?= priority
 gdb:
 	riscv64-unknown-elf-gdb \
     -ex 'file bin/kernel' \
     -ex 'set arch riscv:rv64' \
-    -ex 'target remote localhost:1234'
+	-ex 'target remote localhost:1234' \
+	-ex 'add-symbol-file obj/__user_$(UPROG).out'
 
 spike: $(UCOREIMG)
 	$(V)$(SPIKE) $(UCOREIMG)

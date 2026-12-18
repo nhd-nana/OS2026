@@ -52,7 +52,9 @@ void sched_init(void)
 {
     list_init(&timer_list);
 
-    sched_class = &default_sched_class;
+    /* lab6: switch to Stride scheduler (lab6 function3 step).
+     * Change back to &default_sched_class to run Round-Robin. */
+    sched_class = &stride_sched_class;
 
     rq = &__rq;
     rq->max_time_slice = MAX_TIME_SLICE;
@@ -85,3 +87,51 @@ void wakeup_proc(struct proc_struct *proc)
 }
 
 //lab4 请补充你在lab4中的代码
+//lab6 2412799: schedule() 委托给调度类（这一步材料里没有 YOUR CODE 标记，但必须重写）
+
+/* schedule - 选下一个进程并切换。
+ *
+ * 与 lab5 的三个差别：
+ *   ① 选进程不再自己扫 proc_list，而是 sched_class_pick_next(rq)
+ *   ② 当前进程要先 sched_class_enqueue 放回队列（lab5 里它一直留在链表里）
+ *   ③ 选中的进程要 sched_class_dequeue 从队列摘除
+ *
+ * 为什么必须 enqueue/dequeue：lab5 的 proc_list 是"所有进程"的集合，状态靠 state 区分；
+ * lab6 的 rq 是"可运行进程"的集合 —— 进了 rq 就等于"可运行"。不维护进出会重复入队
+ * （RR_enqueue 里的 assert(list_empty(&proc->run_link)) 会挂）。
+ */
+void schedule(void)
+{
+    bool intr_flag;
+    struct proc_struct *next;
+
+    local_intr_save(intr_flag);
+    {
+        current->need_resched = 0;
+
+        /* 当前进程仍是 RUNNABLE，就放回就绪队列（出队后又被选中的情形由 pick/dequeue 处理） */
+        if (current->state == PROC_RUNNABLE)
+        {
+            sched_class_enqueue(current);
+        }
+
+        /* 让调度类挑一个；挑中后从队列里摘掉，因为它马上要运行了 */
+        if ((next = sched_class_pick_next()) != NULL)
+        {
+            sched_class_dequeue(next);
+        }
+
+        /* 没有任何可运行进程时用 idleproc 兜底，否则 current 就悬空了 */
+        if (next == NULL)
+        {
+            next = idleproc;
+        }
+
+        next->runs++;
+        if (next != current)
+        {
+            proc_run(next);
+        }
+    }
+    local_intr_restore(intr_flag);
+}
