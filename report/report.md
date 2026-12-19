@@ -81,8 +81,151 @@ lab6 目标：struct sched_class 函数指针表（init/enqueue/dequeue/pick_nex
 
 ### 功能模块一：调度框架与代码更新
 
-> （待 2412799-葛熠 填写：`alloc_proc` 调度字段、`interrupt_handler` 接 `sched_class_proc_tick`、
-> `schedule()` 重写，以及六个理解题对应的实现说明）
+**负责人：** 2412799-葛熠
+
+#### 一、模块功能描述
+
+本模块不实现任何具体调度算法，而是**把"调度"从硬编码变成可插拔**。三件事：
+
+| 任务 | 位置 | 一句话 |
+|---|---|---|
+| 更新 `alloc_proc` | `proc.c:85` | 新进程必须带着"干净的调度状态"出生 |
+| 更新 `interrupt_handler` | `trap.c:98` | 时钟节拍要交给调度类，而不是硬写 `need_resched` |
+| 重写 `schedule()` | `sched.c` | 从"自己扫 `proc_list`"改成"委托 `sched_class`" |
+
+前两项材料给了 `YOUR CODE` 标记；**第三项没有标记，但必须重写**——这是本章最容易漏的一处。
+
+#### 二、实现
+
+**（1）`alloc_proc` 补 6 个调度字段**
+
+在 lab5 已有的初始化之后追加：
+
+```c
+proc->rq = NULL;
+list_init(&(proc->run_link));
+proc->time_slice = 0;
+skew_heap_init(&(proc->lab6_run_pool));
+proc->lab6_stride = 0;
+proc->lab6_priority = 1;      /* 不能为 0：BIG_STRIDE / priority 会除零 */
+```
+
+三个"为什么"：
+
+- **`run_link` 必须 `list_init`**：它是链表节点。`list_init` 后 `next == prev == self`，
+  所以 `list_empty` 为真——`RR_enqueue` 的 `assert(list_empty(&proc->run_link))` 依赖这一点。
+  不初始化（保留 `kmalloc` 的脏数据）一入队就破坏链表。
+- **`lab6_run_pool` 必须 `skew_heap_init`**：斜堆节点同理，未初始化就是野指针。
+- **`lab6_priority = 1` 不是 0**：`stride_pick_next` 里算 `BIG_STRIDE / priority`，
+  初值 0 会除零。给 1 是最安全的下界（等价于"最低优先级"）。
+
+**（2）`interrupt_handler` 把节拍交给调度类**
+
+```c
+case IRQ_S_TIMER:
+    clock_set_next_event();          /* 重装：sbi_set_timer 是一次性闹钟 */
+    ticks++;
+    if (current != NULL) {
+        sched_class_proc_tick(current);   /* ← 本章的关键改动 */
+    }
+    break;
+```
+
+与 lab5 的对比：
+
+```c
+/* lab5 */
+current->need_resched = 1;              /* ← 把 RR 的"用完就换"写死在中断里 */
+```
+
+**为什么改**：lab5 那行等价于"中断处理知道用什么调度算法"。可插拔框架要求中断只负责
+"报一个节拍"，具体怎么处理由 `sched_class->proc_tick` 决定。否则每加一个算法都要改中断处理。
+
+注意 `sched_class_proc_tick()` 内部对 `idleproc` 有特殊处理（直接置 `need_resched`，不入队），
+所以传 `current` 就行，不用自己判。
+
+**（3）`schedule()` 重写（无 `YOUR CODE` 标记）**
+
+```c
+void schedule(void) {
+    bool intr_flag;
+    struct proc_struct *next;
+    local_intr_save(intr_flag);
+    {
+        current->need_resched = 0;
+        if (current->state == PROC_RUNNABLE) {
+            sched_class_enqueue(current);        /* ① 放回就绪队列 */
+        }
+        if ((next = sched_class_pick_next()) != NULL) {
+            sched_class_dequeue(next);           /* ② 选中的从队列摘除 */
+        }
+        if (next == NULL) {
+            next = idleproc;                     /* ③ 兜底 */
+        }
+        next->runs++;
+        if (next != current) {
+            proc_run(next);
+        }
+    }
+    local_intr_restore(intr_flag);
+}
+```
+
+**与 lab5 的三个差别**：
+
+| | lab5 | lab6 |
+|---|---|---|
+| 选进程 | 直接扫 `proc_list` 找 `PROC_RUNNABLE` | `sched_class_pick_next(rq)` |
+| 当前进程 | 一直留在链表里不动 | `enqueue(current)` 放回队尾 |
+| 选中后 | 不摘除 | `dequeue(next)` 摘除 |
+
+**为什么必须入队/出队**：这是理解 lab6 的关键。
+
+- lab5 的 `proc_list` 是"**所有进程**"的集合，是否可运行靠 `state` 字段区分；
+- lab6 的 `rq` 是"**可运行进程**"的集合——**进了 `rq` 就等于"可运行"**。
+
+两者语义不同，所以 `schedule` 必须维护集合的进出：被切走的进程要回到集合里，
+被选中的进程要离开（它马上就跑了，不该留在就绪队列里等别人选它）。
+不维护的话同一进程会重复入队，`RR_enqueue` 的 `list_empty` 断言立刻挂。
+
+#### 三、边界情况
+
+| 场景 | 处理 | 为什么 |
+|---|---|---|
+| 当前进程已是 `PROC_ZOMBIE`/`SLEEPING` | 不入队 | 已不可运行，进队会让 `pick_next` 选到它 |
+| 所有进程都不可运行 | `next = idleproc` | 否则 `next == NULL`，`proc_run` 会崩 |
+| `next == current` | 只 `runs++`，不调 `proc_run` | 避免无意义地保存/恢复自己 |
+| 调度过程中来中断 | 全程 `local_intr_save/restore` | `current`/`rq`/页表三者必须一致 |
+
+#### 四、材料没写但必须做的改动
+
+`print_ticks()` 在 `DEBUG_GRADE` 下会 `panic("EOT")`，且每 100 tick（= 1 秒）触发一次。
+而 `priority` 程序要跑 **2 秒**（`MAX_TIME = 2000`），提前 panic 会导致
+`all user-mode processes have quit.` 永远打不出来——这一条实测踩过：
+
+```
+100 ticks
+End of Test.
+kernel panic at kern/trap/trap.c:27:  EOT: kernel seems ok.
+```
+
+所以 lab6 的时钟分支**去掉 `print_ticks()` 调用**。lab3/lab4/lab5 需要它打印 `100 ticks`，
+lab6 的 grade 不要求这个串，其"ticks 打印"需求已被调度测试取代。
+
+> 注意区分：`ticks++` **必须保留**（`sys_gettime` 靠 `ticks*10` 算毫秒），
+> 只是不调 `print_ticks()`。
+
+#### 五、测试与验收
+
+本模块没有独立测试，正确性由两个调度器的测试**间接验证**：
+
+| 判据 | 依赖本模块的哪一项 |
+|---|---|
+| `[Test RR Scheduler] PASS` | `alloc_proc` 的 `run_link` 初始化；`schedule` 的 enqueue/dequeue 逻辑 |
+| `[Test Stride Scheduler] PASS` | 同上，且 `lab6_priority` 初值非 0 |
+| `priority` 能跑完 | `interrupt_handler` 正确传节拍（否则时间片不减、不切换） |
+
+实测 `make grade` = **60/60**。
 
 ### 功能模块二：Round-Robin 调度
 
@@ -335,27 +478,211 @@ Total Score: 60/60
 
 #### 3. 六个理解题（调度框架）
 
-> （待 2412799-葛熠 填写）
+> 2412799-葛熠
+
+**（1）`struct sched_class` 每个函数指针的作用与调用时机**
+
+| 成员 | 调用者 | 调用时机 | 该做什么 |
+|---|---|---|---|
+| `init(rq)` | `sched_init()` | 内核启动时**一次** | 初始化就绪队列到空状态（含 `max_time_slice`） |
+| `enqueue(rq, proc)` | `wakeup_proc()`、`schedule()` | 进程变为可运行 / 被切走放回 | 放进就绪集合；给有效时间片 |
+| `dequeue(rq, proc)` | `schedule()` | 选中某进程之后 | 从就绪集合摘除（它马上要运行） |
+| `pick_next(rq)` | `schedule()` | 每次调度 | 返回下一个该跑的；空则 `NULL` |
+| `proc_tick(rq, proc)` | `sched_class_proc_tick()` ← 时钟中断 | 每个 tick | 扣时间片；用尽置 `need_resched` |
+
+**为什么用函数指针而不是固定函数**：
+
+- **框架与策略分离**：`sched.c` 只写 `sched_class->pick_next(rq)`，不知道是 RR 还是 Stride；
+- **运行期可换**：`sched_init()` 里改一行 `sched_class = &xxx` 就换算法，不用改任何调用点；
+- **可扩展**：加 FIFO/SJF/CFS 只要再写一个 `sched_class` 实例和五个函数。
+
+如果写成固定函数，每加一个算法都要改 `sched.c`，所有调用点都要加 `if/else` 分支——
+这正是 Linux 借鉴过来的"调度类"设计。
+
+**（2）`run_queue` 在 lab5 / lab6 的差异；为什么要同时支持链表和斜堆**
+
+| 字段 | lab5 | lab6 |
+|---|---|---|
+| `run_list` | 有（双向链表） | 有 |
+| `proc_num` | 有 | 有 |
+| `max_time_slice` | 有 | 有 |
+| `lab6_run_pool` | **无** | **有**（斜堆头指针） |
+
+lab5 的 `run_queue` 只服务于一种算法（FIFO），所以一个链表就够。lab6 要同时支撑两种算法：
+
+- **RR 用链表**：入队/出队/取队首都是 O(1)，队首天然就是"下一个"；
+- **Stride 用斜堆**：每次要取 `lab6_stride` 最小的那个。用链表得 O(n) 扫一遍，
+  用斜堆 O(log n)。
+
+**为什么放在同一个 `struct run_queue` 里**：因为框架的接口签名是固定的
+（`void (*enqueue)(struct run_queue *, struct proc_struct *)`）。如果每个算法有自己的
+`run_queue` 类型，接口签名就得跟着变，框架就不再统一。共用同一个结构 + 各算法只用自己那部分字段，
+是最小代价的做法。（代价是有些字段对某个算法是"闲置"的。）
+
+**（3）`sched_init` / `wakeup_proc` / `schedule` 在 lab6 的变化**
+
+| 函数 | lab5 | lab6 |
+|---|---|---|
+| `sched_init()` | 无此概念（调度写死在 `schedule` 里） | 选调度类 + 初始化 `rq` + 打印类名 |
+| `wakeup_proc()` | 只把 `state` 改成 `PROC_RUNNABLE` | 还调 `sched_class_enqueue(proc)`——被唤醒的进程要真正回到就绪队列 |
+| `schedule()` | 自己遍历 `proc_list` 找 `PROC_RUNNABLE` | 委托调度类：`enqueue(current)` → `pick_next()` → `dequeue(next)` |
+
+**如何与算法解耦**：三个函数都只调 `sched_class_*` 包装函数，不出现任何算法名。
+`sched_class_enqueue/dequeue/pick_next` 又对 `idleproc` 做统一特判（不入队），
+所以算法实现里完全不用关心 idleproc。
+
+**（4）从内核启动到调度器初始化完成的流程**
+
+```
+kern_init()
+ ├─ pmm_init() → vmm_init()            内存与页表就绪
+ ├─ idt_init()                         stvec = &__alltraps
+ ├─ proc_init()
+ │    ├─ alloc_proc() → idleproc       新 PCB 带干净的调度字段
+ │    └─ kernel_thread(init_main) → initproc
+ ├─ sched_init()
+ │    ├─ list_init(&timer_list)
+ │    ├─ sched_class = &stride_sched_class     ← 选算法
+ │    ├─ rq = &__rq
+ │    ├─ rq->max_time_slice = MAX_TIME_SLICE
+ │    ├─ sched_class->init(rq)                  ← 让算法初始化队列
+ │    └─ cprintf("sched class: %s\n", ...)
+ ├─ clock_init()                        装第一次闹钟
+ ├─ intr_enable()                       开总闸
+ └─ cpu_idle()                          进入空闲循环，等第一次 schedule
+```
+
+`default_sched_class` / `stride_sched_class` 与框架的关联点就是那一行
+`sched_class = &xxx`——`sched.h` 里 `extern` 声明了它们，`default_sched.h` 负责导出。
+
+**（5）完整调度流程图**
+
+```
+        ┌──────────────────────────────────────────┐
+        │ 时钟中断（10ms 一次）                     │
+        └──────────────────┬───────────────────────┘
+                           ↓
+        interrupt_handler: IRQ_S_TIMER
+            clock_set_next_event()   ← 重装（一次性闹钟）
+            ticks++
+            sched_class_proc_tick(current)
+                 └─ RR_proc_tick / stride_proc_tick
+                      time_slice--
+                      time_slice == 0  →  need_resched = 1
+                           ↓
+        trap() 末尾： if (!in_kernel && current->need_resched)
+                           ↓
+        schedule()
+            local_intr_save
+            current->need_resched = 0
+            current 仍 RUNNABLE → sched_class_enqueue(current)   ← 放回队尾
+            next = sched_class_pick_next(rq)                     ← 选下一个
+            next != NULL → sched_class_dequeue(next)             ← 摘除
+            next == NULL → next = idleproc
+            next->runs++
+            next != current → proc_run(next)
+                 current = next
+                 pgdir 变了才写 satp + flush_tlb
+                 switch_to(&prev->context, &next->context)
+            local_intr_restore
+```
+
+**`need_resched` 的作用**：它是"**该换人了**"这个意图的载体，而不是"立刻换"的命令。
+
+- 时钟中断里设置它（在中断上下文，不能直接切栈）；
+- 真正切换只发生在**安全的点上**：`trap()` 返回用户态之前（`!in_kernel`）、
+  或 `cpu_idle` 循环里、或 `do_yield`/`do_wait`/`do_exit` 等主动让出 CPU 的地方。
+
+这样"标记"与"执行"分离，避免在内核临界区或中断上下文里切换。
+
+**（6）加新算法要改哪些代码；为什么现在便于切换**
+
+加一个算法（比如 FIFO）只需：
+
+1. 新建 `kern/schedule/default_sched_fifo.c`，实现五个函数；
+2. 定义一个 `struct sched_class fifo_sched_class = { .name = "fifo_scheduler", ... }`；
+3. `default_sched.h` 里加一行 `extern struct sched_class fifo_sched_class;`；
+4. `Makefile` 的 `KSRCDIR` 已包含 `kern/schedule`，不用改；
+5. `sched_init()` 里改成 `sched_class = &fifo_sched_class;`。
+
+**不需要改**：`sched.c` 的框架函数、`proc.c`、`trap.c`、任何用户程序。
+
+**为什么便于切换**：因为"选谁"这个决策被收敛到五个函数指针后面了。
+框架只认接口不认算法，所以换算法 = 换一个结构体实例，一行赋值。
+对比 lab5：换算法要重写 `schedule()` 的遍历逻辑，且没有第二个算法可换。
 
 ## 五、测试与验证
 
-### 5.1 运行结果（`make qemu`）
+### 5.1 运行结果（`make qemu`，Stride 调度器）
 
 ```text
 sched class: stride_scheduler
 ++ setup timer interrupts
-this initproc, pid = 1, name = "init"
-kernel_execve: pid = 2, name = "hello".
-Hello world!!.
-I am process 2.
-hello pass.
+kernel_execve: pid = 2, name = "priority".
+set priority to 6
+main: fork ok,now need to wait pids.
+set priority to 5
+set priority to 4
+set priority to 3
+set priority to 2
+set priority to 1
+child pid 7, acc 560000, time 2350
+child pid 5, acc 348000, time 2040
+child pid 4, acc 228000, time 2080
+child pid 3, acc 148000, time 2120
+child pid 6, acc 484000, time 2160
+main: pid 3, acc 148000, time 2200
+main: pid 4, acc 228000, time 2280
+main: pid 5, acc 348000, time 2280
+main: pid 6, acc 484000, time 2320
+main: pid 7, acc 560000, time 2350
+main: wait pids over
+sched result: 1 2 2 3 4
 all user-mode processes have quit.
 init check memory pass.
 ```
 
-> 当前 `sched_init()` 选的是 `stride_sched_class`，所以默认打印 `sched class: stride_scheduler`。
+读法：
 
-### 5.2 自动评分（`make grade`）
+| 输出 | 含义 |
+|---|---|
+| `sched class: stride_scheduler` | `sched_init()` 里选的是 `stride_sched_class` |
+| `set priority to 6` | 父进程（pid 2）把自己设为 6 |
+| `set priority to 1..5` | 5 个子进程各自设优先级（`priority.c` 里 `lab6_setpriority(i+1)`） |
+| `child pid N, acc X` | 每个子进程在 2 秒内累计的循环次数 |
+| `sched result: 1 2 2 3 4` | `status[i]*2/status[0]+1)/2`，即**相对优先级 1 各进程拿到的 CPU 倍数** |
+
+**`acc` 随优先级单调递增**：优先级 2→6 对应 `148000 → 228000 → 348000 → 484000 → 560000`，
+这正是 Stride 的语义——CPU 时间正比于优先级。
+
+`sched result: 1 2 2 3 4` 与指导书示例 `1 1 2 2 3` 比例不同、趋势一致。
+差异来自 `BIG_STRIDE` 取值与时间片粒度的具体组合；重要的是**单调性正确**。
+
+### 5.2 与 RR 的对比（同一程序，只改 `sched_init()` 一行）
+
+把 `sched_init()` 里的 `sched_class = &stride_sched_class;` 改回 `&default_sched_class`，
+同一套代码、同一个程序，结果变成：
+
+```text
+sched class: RR_scheduler
+child pid 3, acc 296000, time 2010
+child pid 4, acc 284000, time 2020
+child pid 5, acc 280000, time 2030
+child pid 6, acc 288000, time 2040
+child pid 7, acc 264000, time 2050
+sched result: 1 1 1 1 1
+```
+
+| | Stride | RR |
+|---|---|---|
+| `acc`（优先级 2→6） | 148000 / 228000 / 348000 / 484000 / 560000 | 296000 / 284000 / 280000 / 288000 / 264000 |
+| `sched result` | `1 2 2 3 4` | `1 1 1 1 1` |
+| 结论 | CPU 时间**正比于优先级** | 各进程**基本均分** |
+
+**这一组对比是本章最直接的证据**：同一行代码切换算法，行为立刻按预期改变。
+也说明"可插拔"不是摆设——框架确实做到了"换算法不改其它代码"。
+
+### 5.3 自动评分（`make grade`）
 
 ```text
 lab6 injection complete
@@ -367,22 +694,119 @@ priority:                (3.6s)
 Total Score: 60/60
 ```
 
-分值（满分 60）：RR Scheduler 10 + Stride Scheduler 10 + `priority` 程序输出 30 + 基础串 10。
+> 输出里 `-check result:` 和 `-RR Scheduler:` 挤在同一行，是 `grade.sh` 的
+> `show_check_tag` 用 `printf "%-40s"` 不换行导致的，不是抄错。
+
+分值（满分 **60**）：
+
+| 项 | 分值 | 判据 |
+|---|---|---|
+| RR Scheduler | 10 | `[Test RR Scheduler] PASS`（`test_lab6.c` 的 mock 单测） |
+| Stride Scheduler | 10 | `[Test Stride Scheduler] PASS`（同上） |
+| `priority` 程序输出 | 30 | `kernel_execve:` / `main: fork ok` / `set priority to 5..1` / `all user-mode processes have quit.` / `init check memory pass.`，且不含 `user panic at .*` |
+| 基础串 | 10 | `memory management: default_pmm_manager` + 6 个 `check_*` + `++ setup timer interrupts` |
+
+两个调度器测试是**纯数据结构测试**：用 `memset` 出来的 mock `proc_struct` / `run_queue`
+直接调 `sched_class` 的五个接口，不依赖内核真正跑起来。所以它们能独立验证算法实现，
+与"priority 程序能不能跑完"解耦。
 
 ## 六、实验总结与收获
 
 ### 6.1 本实验知识点与 OS 原理的对应
 
-> （待统稿）
+| 实验里做的事 | OS 原理中的概念 | 关系说明 |
+|---|---|---|
+| `struct sched_class` 五个函数指针 | 调度类 / 调度策略可插拔 | Linux 的 `struct sched_class`（`fair_sched_class`/`rt_sched_class`）是同一设计，ucore 是它的简化版 |
+| `run_queue` + `proc_num` | 就绪队列 | 真实内核是 per-CPU 的 `struct rq`；本实验单核所以只有一个全局 `rq` |
+| `time_slice` 每 tick 减 1 | 时间片 / 时间配额 | 真实内核用 `sched_clock` 算虚拟运行时间，粒度更细 |
+| `need_resched` 标记 + 安全点切换 | 调度点（scheduling point） | Linux 也是"置 `TIF_NEED_RESCHED` → 在返回用户态等安全点才切"，不在中断里直接切 |
+| `RR_pick_next` 取队首 | 轮转（Round-Robin） | 真实的 RR 用于实时调度类（`SCHED_RR`） |
+| `lab6_stride` + `pass` | 比例公平 / CPU 份额 | 与 CFS 的 `vruntime` 同源——都是"累计已获得的服务量，选最小的那个" |
+| `BIG_STRIDE / priority` | 权重的倒数关系 | CFS 里是 `vruntime += delta * NICE_0_WEIGHT / weight`，本质相同 |
+| 斜堆取最小值 | 优先队列 / 红黑树 | Linux CFS 用红黑树（`struct rb_root`），本实验用斜堆（更简单，均摊 O(log n)） |
+| `sched_class_proc_tick` 由时钟中断调用 | 时钟节拍驱动调度 | 与 `tick`/`jiffies` 机制对应 |
+| `idleproc` 不入 `rq`、兜底 | idle 线程 / swapper | 内核不能"没有当前任务"，必须有 idle 兜底 |
+| Stride 溢出用带符号差值比较 | 无符号回绕比较（`time_after` 宏） | Linux 的 `time_before/time_after` 就是同一技巧：`(long)(a-b) < 0` |
+
+**最值得记住的一条**：`need_resched` 这个"标记而非命令"的设计。
+它把"该换了"与"现在能换"分开——中断里只标记，切换只发生在安全点（返回用户态前 / 主动让出时）。
+这样内核临界区、中断上下文都不会被突然切换打断。
 
 ### 6.2 OS 原理中重要但本实验未覆盖的知识点
 
-> （待统稿）
+1. **多核调度（SMP）与负载均衡**：本实验只有一个全局 `rq`、单核。真实内核是 per-CPU `rq`，
+   需要 `load_balance` 在核间迁移任务，还要处理 CPU 亲和性、NUMA。
+2. **优先级反转与优先级继承**：Stride 只按权重分配时间，不处理"低优先级进程持锁阻塞高优先级进程"。
+   实时内核需要优先级继承（PIP）或优先级天花板。
+3. **实时调度**：本实验没有 deadline 概念。真实的 `SCHED_FIFO`/`SCHED_RR` 要保证最坏响应时间，
+   还要防止实时任务被普通任务拖累（`RT throttling`）。
+4. **完整 CFS**：只有 `vruntime` 的雏形，没有红黑树、没有 `min_vruntime` 补偿、
+   没有新任务初始 `vruntime` 的处理（否则新进程会"饿死别人"或"被饿死"）、没有睡眠补偿。
+5. **调度与功耗/频率**：真实内核要和 cpufreq/schedutil 协作（按负载调频），本实验没有。
+6. **NUMA-aware 调度**：跨节点访问内存代价不同，调度要考虑数据局部性。
+7. **调度统计与可观测性**：`/proc/schedstat`、`sched_domain` 调试——本实验只有 `runs` 计数。
+8. **进程组调度与 cgroup**：按组分配 CPU 份额（`cpu.weight`），本实验只到进程粒度。
 
 ### 6.3 AI 协作开发的经历
 
-> （待统稿）
+**（1）提示词把"测试会断言什么"写进去，省掉一整轮返工**
+
+模块二的提示词里明确列了 `RR_init` 必须设 `max_time_slice`、`.name` 必须精确为
+`"RR_scheduler"`——这两条都来自 `test_lab6.c` 的 `assert`。先读测试再写实现，
+避开了"实现对了但过不了测试"。
+
+**（2）"看起来对"的代码只有跑起来才证伪**
+
+本章踩的 4 个坑，代码读起来都没问题：
+
+| 坑 | 现象 | 读代码能否发现 |
+|---|---|---|
+| `RR_init` 忘记设 `max_time_slice` | RR 单测 FAIL | 不能——`sched_init` 里已经赋过值，看着"有人管" |
+| `stride_enqueue` 里 `assert(list_empty(&run_link))` | panic | 不能——正常进程的 `run_link` 确实被 `list_init` 过 |
+| `print_ticks()` 在 `DEBUG_GRADE` 下 1 秒 panic | priority 输出缺最后两行 | 不能——`#ifdef` 里的代码静态读很容易略过 |
+| 注入测试引用 `stride_sched_class` 导致链接失败 | 0 分且看不到错误 | 不能——`grade.sh` 用 `2>&1` 把错误吞了 |
+
+第三条尤其说明问题：**框架自带的调试检查点可能和新程序的行为冲突**。
+`print_ticks()` 在 lab3/4/5 是"证明时钟活着"的手段，到 lab6 变成了"1 秒就终止"的障碍。
+
+**（3）测试的 mock 对象只初始化它要用的字段**
+
+`test_lab6.c` 的 mock `proc_struct` 只做了 `memset` + `skew_heap_init`，
+**没有** `list_init(&run_link)`。所以 Stride 调度器不能假设 `run_link` 可用——
+它只用斜堆，`run_link` 不是它的事实来源。这提醒我们：
+**写实现时要看清"调用者保证什么"，而不是"我以为它应该是什么"。**
+
+**（4）验证必须是可复现的命令**
+
+本章每个结论都来自实际执行：`make grade` 的 60/60 是组长清空重编独立复跑的，
+Stride/RR 的 `acc` 数据是实际 QEMU 输出。没有一处是"应该会这样"。
+
+**（5）代笔要留痕**
+
+模块二/三的初版是组长为了"树能编译、测试能跑"先写的，文件头注明了
+`initial version written by 2412799 ... Owner of this module is xxx -- please review`。
+后来钟一成复核并重写了 RR 部分（补注释、补 `proc->rq = NULL`）。
+**分工不是"谁写第一版"，而是"谁对最终版本负责"**——留痕是为了让责任可追溯。
 
 ## 七、附录：提交记录
 
-> （待统稿）
+| 提交 | 内容 |
+|---|---|
+| `6bec95e` | 建 `lab6` 分支与工作树，放入 Lab6 材料，梳理实验内容与分工 |
+| `1af9daf` | 回填 lab2/3/4/5；模块一（调度字段 / `interrupt_handler` / `schedule()` 重写）；模块二、三初版；`make grade` 60/60 |
+| `06746ec` | 钟一成复核并重写 RR 调度器（补注释、补 `proc->rq = NULL`），补模块二报告与拓展思考 |
+| `7f2910b` | 更新实验步骤 §8.1 为已完成实现 |
+| （本次） | 补报告模块一、六个理解题、§5 测试与验证（Stride/RR 对比）、§6 总结、附录 |
+
+**实际交付**
+
+- [x] 回填 lab2/3/4/5（`proc.c` 301→987 行、`pmm.c` 524→743 行等）
+- [x] 功能模块一：`alloc_proc` 调度字段 + `interrupt_handler` 接 `sched_class_proc_tick` + `schedule()` 重写（葛熠）
+- [x] 功能模块二 Round-Robin（钟一成，复核重写）
+- [x] 功能模块三 Stride（吕鹏哲，初版待复核）
+- [x] `make grade` = **60/60**（两轮独立确认）
+- [x] 报告模块一、模块二、六个理解题、测试与验证、总结
+- [ ] 报告模块三（吕鹏哲）
+- [ ] 报告思考题 2（Stride 正比性证明 / `BIG_STRIDE` 推导，吕鹏哲）
+- [ ] 截图 → `report/images/`
+- [ ] `prompt.md` 模块一、模块三

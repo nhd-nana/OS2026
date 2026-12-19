@@ -11,11 +11,78 @@
 
 ### 生成实现的提示词
 
-> （待 2412799-葛熠 填写）
+[PROMPT]
+在 ucore lab6 骨架上完成三处调度框架改动，不改动任何调度算法文件（`default_sched*.c`）：
+
+1. `kern/process/proc.c` 的 `//lab6 function1-1 YOUR CODE update alloc_proc`：
+   在 lab5 已有初始化之后追加 Lab6 的调度字段初始化；
+2. `kern/trap/trap.c` 的 `//lab6 function1-2 YOUR CODE update interrupt_handler`：
+   `IRQ_S_TIMER` 分支把时钟节拍交给调度框架；
+3. `kern/schedule/sched.c` 的 `schedule()`：**材料里没有 `YOUR CODE` 标记，但必须重写**为委托调度类。
+
+要求：
+
+- `alloc_proc` 追加：`rq = NULL`、`list_init(&run_link)`、`time_slice = 0`、
+  `skew_heap_init(&lab6_run_pool)`、`lab6_stride = 0`、**`lab6_priority = 1`**（不能是 0，否则除零）。
+- `interrupt_handler` 的时钟分支：保留 `clock_set_next_event()` 与 `ticks++`，
+  把原来的 `current->need_resched = 1` 换成 `if (current) sched_class_proc_tick(current);`。
+  **不要再调用 `print_ticks()`**（它在 `DEBUG_GRADE` 下每 100 tick 就 panic，而 priority 要跑 2 秒）。
+- `schedule()` 三步：`enqueue(current)`（若仍 `PROC_RUNNABLE`）→ `pick_next()` →
+  `dequeue(next)`；`next == NULL` 时兜底 `idleproc`；`next != current` 才 `proc_run`；全程关中断。
+
+禁止：不改 `default_sched.c` / `default_sched_stride.c`（那是模块二/三）、
+不改 `sched.c` 里已有的 `sched_class_*` 包装函数与 `wakeup_proc`、
+不把 `idleproc` 塞进就绪队列（框架已特判）。
+
+[RELY]
+
+| 依赖 | 位置 | 提供什么 |
+|---|---|---|
+| `struct run_queue`（`run_list`/`proc_num`/`max_time_slice`/`lab6_run_pool`） | `sched.h:40-47` | 就绪队列，由调度类管理 |
+| `struct sched_class`（5 个函数指针） | `sched.h:17-38` | 可插拔接口 |
+| `sched_class_enqueue/dequeue/pick_next` | `sched.c:17-33` | 包装：`enqueue`/`proc_tick` 对 `idleproc` 特判 |
+| `sched_class_proc_tick(proc)` | `sched.c:35-44` | 时钟节拍入口 |
+| `struct proc_struct` 调度字段 | `proc.h:61-67` | `rq`/`run_link`/`time_slice`/`lab6_*` |
+| `list_init` / `skew_heap_init` | `libs/list.h` / `libs/skew_heap.h` | 链表与斜堆节点初始化 |
+| `MAX_TIME_SLICE`(=5) | `sched.h:8` | 时间片上界 |
+| `proc_run(proc)` | `proc.c` | 真正切换（改 current、切 satp、`switch_to`） |
+| `local_intr_save/restore` | `sync/sync.h` | 关中断保护 |
+
+[GUARANTEE]
+
+```c
+static struct proc_struct *alloc_proc(void);            /* 追加 6 个字段初始化 */
+void interrupt_handler(struct trapframe *tf);           /* IRQ_S_TIMER 分支改调 sched_class_proc_tick */
+void schedule(void);                                     /* 重写：委托 sched_class */
+```
+
+[SPECIFICATION]
+
+- Pre（`alloc_proc`）：PCB 由 `kmalloc` 得到，内容未定义。
+- Post：`rq == NULL`；`run_link` 自环（`list_empty` 为真）；`lab6_run_pool` 已 `skew_heap_init`；
+  `lab6_priority >= 1`。**不得**把进程加入任何队列。
+- Case（`interrupt_handler`）：`current == NULL` 时（内核早期）不得解引用，直接跳过节拍处理。
+- Case（`interrupt_handler`）：`ticks++` 必须保留（`sys_gettime` 依赖 `ticks*10`），
+  但**不调 `print_ticks()`**。
+- Pre（`schedule`）：`current != NULL`；持有可中断的上下文。
+- Post：`rq` 中不再包含"即将运行的那个进程"；`current` 指向新的运行进程；`need_resched` 已清零。
+- Case 1（`current` 仍 `PROC_RUNNABLE`）→ `enqueue(current)`。
+- Case 2（`current` 是 `ZOMBIE`/`SLEEPING`）→ 不入队。
+- Case 3（`pick_next` 返回 `NULL`）→ `next = idleproc`。
+- Case 4（`next == current`）→ 只 `runs++`，不 `proc_run`。
 
 ### 测试覆盖说明
 
-> （待 2412799-葛熠 填写）
+本模块无独立测试，由两个调度器单测与 `priority` 程序间接覆盖：
+
+| 判据 | 依赖本模块的哪一项 | 实测 |
+|---|---|---|
+| `[Test RR Scheduler] PASS` | `alloc_proc` 的 `run_link` 初始化 + `schedule` 的 enqueue/dequeue 正确 | PASS |
+| `[Test Stride Scheduler] PASS` | 同上，且 `lab6_priority` 初值非 0 | PASS |
+| `priority` 跑完并打出最后两行 | `interrupt_handler` 正确传节拍 + 未提前 panic | PASS |
+| `memory management: default_pmm_manager` 等基础串 | lab2 回填 | PASS |
+
+`make grade` = **60/60**。
 
 ---
 
