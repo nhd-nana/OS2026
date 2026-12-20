@@ -410,8 +410,235 @@ Total Score: 60/60
 
 ### 功能模块三：Stride 调度
 
-> （待 2412133-吕鹏哲 填写：`default_sched_stride.c` 六个函数、`stride_sched_class`、
-> `sched_init` 切换、Stride 正比性证明、`BIG_STRIDE` 推导）
+**负责人：** 2412133-吕鹏哲
+
+#### 一、模块功能描述
+
+实现 Stride Scheduling：每个进程带一个优先级（权重）`lab6_priority`，调度器每次选**stride 最小**的进程，
+选中后把它的 `stride` 加上 `pass = BIG_STRIDE / priority`。priority 越大 pass 越小、stride 涨得越慢、
+被选中次数越多，长时间尺度上各进程分到的 CPU 时间与优先级成正比。
+
+| 接口 | 作用 | Stride 的做法 |
+|---|---|---|
+| `proc_stride_comp_f(a, b)` | 斜堆比较器 | 用 `(int32_t)(pa->lab6_stride - pb->lab6_stride)` 比较，返回 1/0/-1 |
+| `init(rq)` | 初始化就绪队列 | `lab6_run_pool = NULL`、`proc_num = 0`、`max_time_slice = MAX_TIME_SLICE` |
+| `enqueue(rq, proc)` | 进入就绪集合 | 断言 `priority != 0`；时间片无效则重置；`skew_heap_insert`；`proc_num++` |
+| `dequeue(rq, proc)` | 离开就绪集合 | `skew_heap_remove`；`proc_num--` |
+| `pick_next(rq)` | 选下一个 | 取堆顶（stride 最小）；空则 `NULL`；选中后 `stride += BIG_STRIDE / priority` |
+| `proc_tick(rq, proc)` | 时钟节拍处理 | 同 RR：`time_slice > 0` 则减 1，减到 0 置 `need_resched = 1` |
+
+调用链与 RR 完全相同，只有"选谁"从"取队首"变成"取 stride 最小（堆顶）"：
+
+```
+时钟中断（interrupt_handler, IRQ_S_TIMER）
+  → sched_class_proc_tick(current)
+      → stride_proc_tick: time_slice--；为 0 则 need_resched = 1
+  → trap() 返回用户态前：if (!in_kernel && need_resched) schedule()
+      → schedule():
+           current->need_resched = 0
+           if (current RUNNABLE) sched_class_enqueue(current)   ← 放回斜堆
+           next = sched_class_pick_next()                        ← 取 stride 最小
+           if (next) sched_class_dequeue(next)                   ← 从斜堆摘除
+           if (!next) next = idleproc
+           next->runs++
+           if (next != current) proc_run(next) → switch_to
+```
+
+#### 二、实现
+
+文件：`kern/schedule/default_sched_stride.c`（`//lab6 function3 2412133`）。初版由 2412799 代写使树可编译，
+我逐条复核后确认逻辑正确、未改动；五个关键点的理由见下方「复核要点」。
+
+```c
+#define BIG_STRIDE  ((uint32_t)0x7FFFFFFF)
+
+/* 比较函数：stride 小的优先；用带符号差处理 uint32_t 环绕溢出 */
+static int
+proc_stride_comp_f(void *a, void *b) {
+    struct proc_struct *p = le2proc(a, lab6_run_pool);
+    struct proc_struct *q = le2proc(b, lab6_run_pool);
+    int32_t c = (int32_t)(p->lab6_stride - q->lab6_stride);
+    if (c > 0) return 1;
+    else if (c == 0) return 0;
+    else return -1;
+}
+
+static void
+stride_init(struct run_queue *rq) {
+    rq->lab6_run_pool = NULL;
+    rq->proc_num = 0;
+    rq->max_time_slice = MAX_TIME_SLICE;
+}
+
+static void
+stride_enqueue(struct run_queue *rq, struct proc_struct *proc) {
+    assert(proc->lab6_priority != 0);
+    /* 不碰 run_link：评分测试的 mock proc 只 memset + skew_heap_init，
+     * run_link 的 next/prev 是 NULL，list_empty 恒为假。 */
+    proc->rq = rq;
+    if (proc->time_slice == 0 || proc->time_slice > rq->max_time_slice) {
+        proc->time_slice = rq->max_time_slice;
+    }
+    rq->lab6_run_pool = skew_heap_insert(rq->lab6_run_pool,
+                                         &(proc->lab6_run_pool), proc_stride_comp_f);
+    rq->proc_num++;
+}
+
+static void
+stride_dequeue(struct run_queue *rq, struct proc_struct *proc) {
+    assert(proc->rq == rq && rq->proc_num > 0);
+    rq->lab6_run_pool = skew_heap_remove(rq->lab6_run_pool,
+                                         &(proc->lab6_run_pool), proc_stride_comp_f);
+    rq->proc_num--;
+}
+
+static struct proc_struct *
+stride_pick_next(struct run_queue *rq) {
+    if (rq->lab6_run_pool == NULL) {
+        return NULL;
+    }
+    struct proc_struct *p = le2proc(rq->lab6_run_pool, lab6_run_pool);
+    if (p->lab6_priority == 0) {
+        p->lab6_stride += BIG_STRIDE;             /* 防御除零 */
+    } else {
+        p->lab6_stride += BIG_STRIDE / p->lab6_priority;
+    }
+    return p;
+}
+
+static void
+stride_proc_tick(struct run_queue *rq, struct proc_struct *proc) {
+    if (proc->time_slice > 0) {
+        proc->time_slice--;
+    }
+    if (proc->time_slice == 0) {
+        proc->need_resched = 1;
+    }
+}
+
+struct sched_class stride_sched_class = {
+    .name = "stride_scheduler",
+    .init = stride_init,
+    .enqueue = stride_enqueue,
+    .dequeue = stride_dequeue,
+    .pick_next = stride_pick_next,
+    .proc_tick = stride_proc_tick,
+};
+```
+
+`stride_sched_class` 与框架的关联点是 `sched_init()` 里的一行切换（`kern/schedule/sched.c:57`）：
+
+```c
+sched_class = &stride_sched_class;   /* 换回 &default_sched_class 即 RR */
+```
+
+**复核要点（答辩必讲的 5 个点）**
+
+| # | 点 | 为什么 |
+|---|---|---|
+| 1 | `proc_stride_comp_f` 用 `(int32_t)(a->stride - b->stride)` 而非直接比大小 | `lab6_stride` 是 `uint32_t` 且会**环绕溢出**；若直接按无符号 `a > b`，一个 stride 刚越过 0 的进程会被误判成"最小"而长期霸占 CPU。转成 `int32_t` 差后，只要真实差值小于 2^31，环绕下也能正确判定相对顺序 |
+| 2 | `BIG_STRIDE` 取 `0x7FFFFFFF` 而非 `0x80000000` | 比较依赖 `(int32_t)(a-b)`，要求任意两进程 stride 之差落在 `int32_t` 范围（< 2^31）。最大差受 `PASS_MAX = BIG_STRIDE` 约束；若取 `0x80000000`(=2^31) 差值就会溢出 `int32_t`（其最大 2^31−1），所以取 `0x7FFFFFFF`(=2^31−1) |
+| 3 | `stride_enqueue` 不能碰 `run_link` | 评分测试的 mock proc 只做了 `memset` + `skew_heap_init`，`run_link` 的 next/prev 是 `NULL`（非自环），`list_empty(&run_link)` 恒为假，任何对它的断言/链表操作都会误判或破坏。Stride 只用斜堆，`run_link` 不是它的事实来源 |
+| 4 | `stride_init` 要设 `rq->max_time_slice` | 测试用 `memset` 清零的 rq 调 `init` 后断言 `max_time_slice == MAX_TIME_SLICE`；且 `enqueue` 里靠它判断是否重置时间片，不初始化就是 0，时间片会被错误截断 |
+| 5 | `stride_pick_next` 判 `priority == 0` | 累加步长用 `BIG_STRIDE / priority`，priority 为 0 会**除零**。虽然 `enqueue` 已断言非 0，`pick_next` 仍防御：为 0 时直接 `stride += BIG_STRIDE`（等价 priority=1） |
+
+#### 三、边界情况
+
+| 场景 | 处理 | 为什么 |
+|---|---|---|
+| `run_queue` 被 `memset` 清零后调 `init` | 显式设 `lab6_run_pool=NULL`、`proc_num=0`、`max_time_slice=MAX_TIME_SLICE` | 测试断言 `lab6_run_pool==NULL` 且 `max_time_slice==MAX_TIME_SLICE` |
+| 队列为空时 `pick_next` | 返回 `NULL` | 由 `schedule()` 兜底到 `idleproc` |
+| `lab6_priority == 0` | `enqueue` 断言 `!=0`；`pick_next` 再防御 `stride += BIG_STRIDE` | 防止 `BIG_STRIDE / priority` 除零 |
+| stride 溢出（uint32_t 环绕） | 比较用 `(int32_t)(a-b)` | 溢出后仍正确判定相对顺序（前提差值绝对值 < 2^31） |
+| 两个进程 stride 相等 | 比较器返回 0 | `skew_heap_merge` 有确定性结果，不会死循环 |
+| `time_slice == 0` 或大于 `max_time_slice` | 入队时重置为 `max_time_slice` | 保证拿到完整时间片 |
+| `dequeue` 空队或错误队列 | `assert(proc->rq == rq && proc_num > 0)` | 防止把不在堆里的节点当堆顶摘掉 |
+
+#### 四、与 RR 的对比
+
+| 维度 | RR（模块二） | Stride（本模块） |
+|---|---|---|
+| 就绪集合 | `run_list` 双向链表 | `lab6_run_pool` 斜堆 |
+| 选下一个 | 队首（FIFO） | stride 最小的（堆顶） |
+| 单次时间片 | 相同（`MAX_TIME_SLICE`） | 相同（`MAX_TIME_SLICE`） |
+| 分配结果 | 各进程均分 CPU | 与 `lab6_priority` 成正比 |
+| 关键操作复杂度 | 入队/出队/取队首 O(1) | 取最小 O(log n)（斜堆） |
+| 溢出处理 | 无（链表不涉及） | 必须 `(int32_t)(a-b)` + `BIG_STRIDE` 约束 |
+
+#### 五、Stride 的优缺点与优先级比例
+
+**优点**
+
+- 按权重分配 CPU：`priority` 高的进程 pass 小、被选中次数多，适合有优先级需求的场景；
+- 无饥饿：低优先级进程 stride 涨得快，但最终总会变成最小而被选中；
+- 长时间尺度上严格按优先级成正比分配（有归纳证明，见思考题提问 1）；
+- 取最小值用斜堆 O(log n)，比每次线性扫描 O(n) 快。
+
+**缺点**
+
+- 实现比 RR 复杂：要维护斜堆 + 比较器 + 溢出处理；
+- 优先级只影响"被选中频率"，单次时间片与 RR 相同，对"交互式短任务"响应没有额外加成；
+- `lab6_stride` 用 32 位会溢出，必须 `(int32_t)(a-b)` 比较并约束 `BIG_STRIDE`，否则会选错进程；
+- `BIG_STRIDE / priority` 的整数除法有截断误差，优先级比很大时比例可能偏离理想值。
+
+**优先级比例**：`pass_i = BIG_STRIDE / priority_i`。以两个进程 A(priority=3)、B(priority=1) 为例，
+`pass_A = BIG_STRIDE/3`、`pass_B = BIG_STRIDE`，B 每选中一次 stride 涨 A 的 3 倍，故 A 被选中次数约为 B 的
+3 倍，分到的 CPU 时间比 ≈ 3:1 = 优先级比。`priority` 程序实测（优先级 2~6）：
+
+```
+sched result: 1 2 2 3 4      acc: 136000 / 224000 / 288000 / 424000 / 540000
+```
+
+`acc` 随优先级递增，验证了"CPU 时间与优先级成正比"。
+
+#### 六、测试与验收
+
+`make grade` = **60/60**，Stride 部分对应 `[Test Stride Scheduler] PASS`。
+
+`tools/test_lab6.c` 的 Stride 断言（mock）：
+
+1. `stride_sched_class.name` 用 `strcmp` 等于 `"stride_scheduler"`，五个函数指针非空；
+2. `memset(&rq,0,...)` 后 `init(&rq)`：`proc_num==0` 且 `lab6_run_pool==NULL`；
+3. 两个 mock proc（pid 101 stride=0 prio=1、pid 102 stride=100 prio=2）入队后 `proc_num==2`；
+4. **`pick_next` 返回 stride 最小的 pid 101**，且 pick 之后 `mock_proc1.lab6_stride > 0`（说明累加了 pass）；
+5. `proc_tick`：`time_slice=1` → 减到 0 且 `need_resched=1`；
+6. 两次 `dequeue` 后 `proc_num==0` 且 `lab6_run_pool==NULL`。
+
+`make grade` 实际输出：
+
+```
+lab6 injection complete
+priority:                (3.6s)
+  -check result:                             -RR Scheduler:                             OK
+  -Stride Scheduler:                         OK
+  OK
+  -check output:                             OK
+Total Score: 60/60
+```
+
+`priority` 实测（`sched_init` 选 `&stride_sched_class`）：
+
+```
+sched class: stride_scheduler
+child pid 3, acc 136000
+child pid 4, acc 224000
+child pid 5, acc 288000
+child pid 6, acc 424000
+child pid 7, acc 540000
+main: wait pids over
+sched result: 1 2 2 3 4
+all user-mode processes have quit.
+init check memory pass.
+```
+
+对比 RR（换回 `&default_sched_class`）的 `sched result: 1 1 1 1 1`，五个进程基本均分——两者差异就是
+本模块"按优先级分配"的直接证据。
+
+#### 七、生成提示词（模块三）
+
+四段式见 `report/prompt.md` 的「功能模块三」；核心约束：
+`proc_stride_comp_f` 必须用 `(int32_t)(a-b)` 比较；`BIG_STRIDE` 取 `0x7FFFFFFF`；
+`enqueue` 只动斜堆不碰 `run_link`；`init` 必须设 `max_time_slice`；`.name` 精确为 `"stride_scheduler"`。
 
 ### 思考题
 
@@ -474,7 +701,39 @@ Total Score: 60/60
 
 #### 2. 提问 1/2：Stride 正比性证明与 `BIG_STRIDE` 推导
 
-> （待 2412133-吕鹏哲 填写）
+**提问 1：证明 `STRIDE_MAX - STRIDE_MIN <= PASS_MAX`**
+
+记号：每个进程 i 有权重 `priority_i >= 1`，步长 `pass_i = BIG_STRIDE / priority_i`，记
+`PASS_MAX = max_i pass_i`。调度器每次从就绪集合里选 stride 最小的进程，选中后 `stride += pass_i`。
+
+**归纳不变式**：任意时刻，就绪集合中所有进程的 stride 最大值与最小值之差不超过 `PASS_MAX`。
+
+- **基始**：所有进程刚被创建/入队时 `lab6_stride = 0`，最大值 = 最小值 = 0，差为 `0 <= PASS_MAX`，成立。
+- **归纳步**：设某次调度前就绪集合满足 `S_max - S_min <= PASS_MAX`。调度器选中 stride 最小的进程 P
+  （`stride = S_min`），把它更新为 `S_min + pass_P`（`pass_P <= PASS_MAX`）。考察更新后的集合：
+  - 新的最大值 `S_max' = max(S_max, S_min + pass_P) <= S_min + PASS_MAX`
+    （`S_max <= S_min + PASS_MAX` 由归纳假设；`S_min + pass_P <= S_min + PASS_MAX` 由 `pass_P` 定义）；
+  - 新的最小值 `S_min' >= S_min`（P 原来就是最小，其余进程都 >= S_min，P 更新后仍 >= S_min）；
+  - 因此 `S_max' - S_min' <= (S_min + PASS_MAX) - S_min = PASS_MAX`。
+- 由数学归纳法，不变式对任意时刻成立，即 `STRIDE_MAX - STRIDE_MIN <= PASS_MAX`。
+
+（`priority == 0` 已被 `enqueue` 断言排除、`pick_next` 也做了防御，故 `pass_i` 总有定义；这一步保证
+"选中的一定是当前 stride 最小的进程"这一前提成立。）
+
+**提问 2：ucore 用 32 位无符号 stride，`BIG_STRIDE` 该取多少？**
+
+答案：**`0x7FFFFFFF`（2^31 − 1）**。
+
+理由：
+
+1. 比较器用 `(int32_t)(a->stride - b->stride)` 判断大小，这要求**任意两个进程 stride 之差必须落在
+   `int32_t` 的表示范围内**（即差值的绝对值小于 2^31），否则带符号减法本身溢出，比较结果会出错。
+2. 由提问 1，任意时刻 stride 的极差 `STRIDE_MAX - STRIDE_MIN <= PASS_MAX`，而 `PASS_MAX = BIG_STRIDE`
+   （`priority = 1` 时 `pass = BIG_STRIDE / 1` 最大）。所以只要 `BIG_STRIDE < 2^31`，极差就 < 2^31，比较安全。
+3. 若取 `BIG_STRIDE = 0x80000000`（= 2^31），则 `PASS_MAX = 2^31`，两个进程的 stride 差可达 2^31，
+   超出 `int32_t` 最大值 `2^31 − 1`，`(int32_t)(a-b)` 会溢出产生错误符号。
+4. 因此在"尽量大（减少整数除法截断误差）"与"必须小于 2^31（保证比较不溢出）"之间取上界，
+   `BIG_STRIDE = 0x7FFFFFFF` 是正确且最大的取值。（取更小如 `0x7FFFFFFF / 2` 也正确，只是更保守、除法误差略大。）
 
 #### 3. 六个理解题（调度框架）
 

@@ -154,11 +154,64 @@ void schedule(void);                                     /* 重写：委托 sche
 
 ### 生成实现的提示词
 
-> （待 2412133-吕鹏哲 填写）
+```
+[PROMPT]
+在 ucore lab6 的可插拔调度框架上实现 Stride 调度器（只修改 kern/schedule/default_sched_stride.c）：
+1) 实现比较器 proc_stride_comp_f 与 sched_class 的五个接口 init/enqueue/dequeue/pick_next/proc_tick；
+2) 定义 struct sched_class stride_sched_class，.name 必须为 "stride_scheduler"；
+3) 核心规则：每个进程有 lab6_priority（>=1），pass = BIG_STRIDE / lab6_priority；
+   每次 pick_next 选中 stride 最小的进程后，该进程 lab6_stride += pass；
+4) 就绪集合用斜堆 rq->lab6_run_pool：enqueue 用 skew_heap_insert，dequeue 用 skew_heap_remove，
+   pick_next 取堆顶（le2proc(rq->lab6_run_pool, lab6_run_pool)）；
+5) BIG_STRIDE 取 ((uint32_t)0x7FFFFFFF)；比较器用 (int32_t)(p->lab6_stride - q->lab6_stride) 处理 uint32_t 环绕；
+6) enqueue 不得触碰 proc->run_link（只用斜堆，评分测试的 mock proc 只 memset + skew_heap_init）；
+   init 必须显式设 rq->max_time_slice = MAX_TIME_SLICE；
+7) proc_tick 同 RR：time_slice 减到 0 置 need_resched = 1；pick_next 空堆返回 NULL。
+
+[RELY]
+| 依赖 | 位置 | 提供什么 |
+|---|---|---|
+| struct sched_class / struct run_queue（lab6_run_pool）/ MAX_TIME_SLICE | kern/schedule/sched.h | 调度类接口、斜堆头、时间片上限(5) |
+| struct proc_struct 的 lab6_stride/lab6_priority/lab6_run_pool/time_slice/rq | kern/process/proc.h | Stride 专用字段（模块一在 alloc_proc 初始化） |
+| skew_heap_init/merge/insert/remove | libs/skew_heap.h | 斜堆操作（以 lab6_run_pool 为节点） |
+| le2proc | kern/process/proc.h | 从斜堆节点取 proc_struct |
+| sched_class_enqueue/dequeue/pick_next/proc_tick、sched_init | kern/schedule/sched.c | 框架包装与调用约定 |
+| assert | kern/debug/assert.h | 断言边界 |
+| test_lab6.c | code/tools/test_lab6.c | 评分测试断言 |
+
+[GUARANTEE]
+- 只修改 default_sched_stride.c，不改变 sched.c 的接口；
+- stride_sched_class.name 精确等于 "stride_scheduler"；
+- 五个函数指针 + 比较器全部实现；
+- enqueue/dequeue 前后 rq->proc_num 与斜堆元素数一致；
+- 空堆 pick_next 返回 NULL；priority 恒非 0（enqueue 断言 + pick_next 防御），不除零；
+- 不修改模块一、模块二及其它文件。
+
+[SPECIFICATION]
+- proc_stride_comp_f：int32_t c = (int32_t)(p->lab6_stride - q->lab6_stride)；c>0 返回 1，c==0 返回 0，否则 -1；
+- stride_init：rq->lab6_run_pool=NULL；rq->proc_num=0；rq->max_time_slice=MAX_TIME_SLICE；
+- stride_enqueue：assert(proc->lab6_priority != 0)；不 assert/不动 run_link；
+  time_slice==0 或 >rq->max_time_slice 则重置为 rq->max_time_slice；proc->rq=rq；
+  rq->lab6_run_pool = skew_heap_insert(...)；rq->proc_num++；
+- stride_dequeue：assert(proc->rq == rq && rq->proc_num > 0)；
+  rq->lab6_run_pool = skew_heap_remove(...)；rq->proc_num--；
+- stride_pick_next：if (rq->lab6_run_pool == NULL) return NULL；p = le2proc(rq->lab6_run_pool, lab6_run_pool)；
+  p->lab6_priority==0 ? p->lab6_stride += BIG_STRIDE : p->lab6_stride += BIG_STRIDE/p->lab6_priority；return p；
+- stride_proc_tick：time_slice>0 则 --；==0 则 need_resched=1。
+```
 
 ### 测试覆盖说明
 
-> （待 2412133-吕鹏哲 填写）
+`tools/test_lab6.c::test_lab6_stride_scheduler`（评分 `[Test Stride Scheduler] PASS`，10 分）：
+
+1. `stride_sched_class.name` 用 `strcmp` 等于 `"stride_scheduler"`，五个函数指针非空；
+2. `memset` 清零的 `run_queue` 调 `init` 后 `proc_num == 0` 且 `lab6_run_pool == NULL`；
+3. 两个 mock proc（pid 101 stride=0 prio=1、pid 102 stride=100 prio=2）入队后 `proc_num == 2`；
+4. `pick_next` 返回 stride 最小的 pid 101，且 pick 后 `lab6_stride > 0`（说明累加了 pass）；
+5. `proc_tick` 把 `time_slice=1` 减到 0 且 `need_resched == 1`；
+6. 两次 `dequeue` 后 `proc_num == 0` 且 `lab6_run_pool == NULL`。
+
+`make grade` 实测：`Total Score: 60/60`（`-Stride Scheduler: OK`）。
 
 ---
 

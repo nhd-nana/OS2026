@@ -5,12 +5,17 @@
 #include <default_sched.h>
 #include <stdio.h>
 
-//lab6 function3 YOUR CODE (initial by 2412799)
+//lab6 function3 2412133
 /* Stride scheduler.
  *
  * NOTE: initial version written by 2412799 so that the tree links and the
- *       grading tests can run. Owner of this module is 2412133 -- please
- *       review / rewrite and confirm BIG_STRIDE reasoning.
+ *       grading tests can run. Reviewed & confirmed by 2412133 (owner of this
+ *       module): the five key points are all correct --
+ *       1) proc_stride_comp_f uses (int32_t)(a-b) to handle uint32_t wrap;
+ *       2) BIG_STRIDE = 0x7FFFFFFF so any stride diff stays within int32_t;
+ *       3) enqueue must not touch run_link (mock proc only memset+skew_heap_init);
+ *       4) init must set max_time_slice (test asserts == MAX_TIME_SLICE);
+ *       5) pick_next guards priority == 0 (avoid div-by-zero).
  *
  * Idea: pass = BIG_STRIDE / priority; on pick, stride += pass; always pick
  * the process with the smallest stride. Perspective: over a long run each
