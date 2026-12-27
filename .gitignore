@@ -12,3 +12,4 @@ tags
 # 导致 assert.h / panic.c 不被提交。这里显式取回。
 !code/kern/debug/
 !code/kern/debug/**
+.sched_algo

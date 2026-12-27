@@ -38,7 +38,15 @@ CFLAGS	+= -fno-builtin -Wall -nostdinc $(DEFS)
 CFLAGS	+= -fno-stack-protector -ffunction-sections -fdata-sections
 CFLAGS	+= -g
 # lab6 Challenge 1: 0=RR 1=STRIDE 2=FIFO 3=SJF
-SCHED_ALGO ?= 1
+# 不写成 ?= 1 的原因：make qemu / make build-priority 不带 SCHED_ALGO 时会回落到，
+# 把刚编好的算法规格覆盖掉（实测 make SCHED_ALGO=0 build-priority 后 make qemu
+# 又变回 stride）。这里改为「默认取上次用过的值」，记在 .sched_algo 里。
+SCHED_FILE	:= .sched_algo
+SCHED_SAVED	:= $(shell cat $(SCHED_FILE) 2>/dev/null)
+ifeq ($(strip $(SCHED_SAVED)),)
+SCHED_SAVED	:= 1
+endif
+SCHED_ALGO	?= $(SCHED_SAVED)
 CFLAGS	+= -DSCHED_ALGO=$(SCHED_ALGO)
 # GCC 14: -Wint-conversion / -Wincompatible-pointer-types default to error
 CFLAGS	+= -Wno-int-conversion -Wno-incompatible-pointer-types
@@ -67,13 +75,13 @@ BINDIR	:= bin
 ALLOBJS	:=
 
 # make 只比较源文件/头文件时间戳，不感知 -D 宏变化，所以改 SCHED_ALGO 不会重编 sched.o。
-# 这里把 SCHED_ALGO 的值落到 obj/.sched_algo，值一变就刷新其时间戳，触发 sched.o 重编。
-SCHED_STAMP := $(OBJDIR)/.sched_algo
+# 这里把 SCHED_ALGO 的值落到 .sched_algo：值变才刷新时间戳（触发 sched.o 重编），
+# 同时把这个值留到下次 make，让后面的 make qemu 沿用同一个算法。
+# 文件放在仓库根而不是 obj/ 下，这样 make clean 不会把选择抹掉。
 FORCE:
-$(SCHED_STAMP): FORCE
-	@mkdir -p $(dir $@)
+$(SCHED_FILE): FORCE
 	@echo '$(SCHED_ALGO)' | cmp -s - $@ || echo '$(SCHED_ALGO)' > $@
-$(OBJDIR)/kern/schedule/sched.o: $(SCHED_STAMP)
+$(OBJDIR)/kern/schedule/sched.o: $(SCHED_FILE)
 ALLDEPS	:=
 TARGETS	:=
 
@@ -289,6 +297,7 @@ grade:
 	$(V)$(RM) -rf $(GRADE_TMP)
 	$(V)$(MKDIR) $(GRADE_TMP)
 	$(V)tar -C . --exclude=.git --exclude=.vscode --exclude=vcs -cf - . | tar -C $(GRADE_TMP) -xf -
+	$(V)echo 1 > $(GRADE_TMP)/$(SCHED_FILE)
 	$(V)python3 tools/inject.py $(GRADE_TMP)
 	$(V)cd $(GRADE_TMP) && $(SH) tools/grade.sh
 	$(V)$(RM) -rf $(GRADE_TMP)
