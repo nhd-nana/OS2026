@@ -65,6 +65,15 @@ OBJDIR	:= obj
 BINDIR	:= bin
 
 ALLOBJS	:=
+
+# make 只比较源文件/头文件时间戳，不感知 -D 宏变化，所以改 SCHED_ALGO 不会重编 sched.o。
+# 这里把 SCHED_ALGO 的值落到 obj/.sched_algo，值一变就刷新其时间戳，触发 sched.o 重编。
+SCHED_STAMP := $(OBJDIR)/.sched_algo
+FORCE:
+$(SCHED_STAMP): FORCE
+	@mkdir -p $(dir $@)
+	@echo '$(SCHED_ALGO)' | cmp -s - $@ || echo '$(SCHED_ALGO)' > $@
+$(OBJDIR)/kern/schedule/sched.o: $(SCHED_STAMP)
 ALLDEPS	:=
 TARGETS	:=
 
@@ -255,7 +264,10 @@ run-%: build-%
 	$(V)$(SPIKE) $(UCOREIMG)
 
 run-nox-%: build-%
-	$(V)$(QEMU) -serial mon:stdio $(QEMUOPTS) -nographic
+	$(V)$(QEMU) -serial mon:stdio -nographic \
+		-machine virt \
+		-bios default \
+		-device loader,file=$(UCOREIMG),addr=0x80200000
 
 build-%: touch
 	$(V)$(MAKE) $(MAKEOPTS) "DEFS+=-DTEST=$* -DTESTSTART=$(RUN_PREFIX)$*_out_start -DTESTSIZE=$(RUN_PREFIX)$*_out_size"
