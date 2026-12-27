@@ -61,7 +61,7 @@ void sched_init(void)
      *   ALGO=3 : &sjf_sched_class      (Challenge 1，最短作业优先，非抢占)
      */
 #ifndef SCHED_ALGO
-#define SCHED_ALGO 1
+#define SCHED_ALGO 0
 #endif
 #if SCHED_ALGO == 0
     sched_class = &default_sched_class;
@@ -105,8 +105,8 @@ void wakeup_proc(struct proc_struct *proc)
     local_intr_restore(intr_flag);
 }
 
-//lab4 请补充你在lab4中的代码
-//lab6 2412799: schedule() 委托给调度类（这一步材料里没有 YOUR CODE 标记，但必须重写）
+// lab4 请补充你在lab4中的代码
+// lab6 2412799: schedule() 委托给调度类（这一步材料里没有 YOUR CODE 标记，但必须重写）
 
 /* schedule - 选下一个进程并切换。
  *
