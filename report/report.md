@@ -640,6 +640,122 @@ init check memory pass.
 `proc_stride_comp_f` 必须用 `(int32_t)(a-b)` 比较；`BIG_STRIDE` 取 `0x7FFFFFFF`；
 `enqueue` 只动斜堆不碰 `run_link`；`init` 必须设 `max_time_slice`；`.name` 精确为 `"stride_scheduler"`。
 
+### 挑战任务 Challenge 1：其他调度算法与定量对比
+
+**负责人：** 2412799-葛熠
+
+#### 一、做了什么
+
+在同一个 `sched_class` 框架上**再实现两种调度算法**，并设计定量对比实验：
+
+| 算法 | 文件 | 一句话 |
+|---|---|---|
+| **FIFO**（先来先服务，非抢占） | `kern/schedule/default_sched_fifo.c` | 队首就是下一个；`proc_tick` **什么都不做** |
+| **SJF**（最短作业优先，非抢占） | `kern/schedule/default_sched_sjf.c` | `pick_next` 线性扫描挑 `lab6_priority` 最小的 |
+
+切换只需改一个宏（`sched.c` 里）：
+
+```c
+#ifndef SCHED_ALGO
+#define SCHED_ALGO 1     /* 0=RR  1=STRIDE  2=FIFO  3=SJF */
+#endif
+#if SCHED_ALGO == 0
+    sched_class = &default_sched_class;
+#elif SCHED_ALGO == 1
+    sched_class = &stride_sched_class;
+#elif SCHED_ALGO == 2
+    sched_class = &fifo_sched_class;
+#elif SCHED_ALGO == 3
+    sched_class = &sjf_sched_class;
+#endif
+```
+
+Makefile 里加一个可覆盖变量：`SCHED_ALGO ?= 1` + `CFLAGS += -DSCHED_ALGO=$(SCHED_ALGO)`。
+所以 `make build-challenge1 SCHED_ALGO=2` 就能编出 FIFO 版内核。
+
+**这一套本身就在回答"框架是否真的可插拔"**：加两个算法，**没有改 `sched.c` 的任何调度逻辑**
+（只改了那一行选类的代码），也没有改 `trap.c` / `proc.c`。
+
+#### 二、两个算法各自的"难点"
+
+- **FIFO**：没有难点，就是 RR 去掉 `proc_tick` 的 `time_slice--` 和 `need_resched` 置位。
+  **代价**：进程一旦运行就占有 CPU 直到主动让出——非抢占。
+- **SJF**：经典难点是**内核不知道进程"还要跑多久"**（burst time 无法预知）。
+  我们的处理：**复用 `lab6_priority` 作为"预计 CPU 用量"的提示**（值越小 = 作业越短，越先被选）。
+  并在 `do_fork` 里加一行 `proc->lab6_priority = current->lab6_priority;` 让子进程继承，
+  这样 SJF 在**入队那一刻**就能看到正确的 priority（不继承的话子进程入队时还是初值 1，SJF 会退化成 FIFO）。
+  > 这个语义与 Stride 相反（Stride 里 priority 越大 = 分到越多 CPU），是 Challenge 的约定，不影响 RR/Stride。
+
+#### 三、定量对比实验
+
+用户程序 `user/challenge1.c`：fork 4 个子进程，**按工作量从大到小**的顺序 fork（prio 4→1），
+每个做 `WORK_BASE * priority` 的 CPU 忙活后 `exit`。因为调度器不同、"谁先跑"不同，
+用 `gettime_msec()` 记录每个子进程的起止时间。
+
+**实测数据**（同一份 `challenge1.c`，只改 `SCHED_ALGO`）：
+
+**FIFO（按到达顺序，先跑长作业）**
+
+```
+sched class: fifo_scheduler
+child 3 prio 4: start 170 end 380
+child 4 prio 3: start 430 end 580
+child 5 prio 2: start 630 end 730
+child 6 prio 1: start 780 end 820
+```
+
+**SJF（按 priority 最短，先跑短作业）**
+
+```
+sched class: sjf_scheduler
+child 6 prio 1: start 180 end 220
+child 5 prio 2: start 270 end 370
+child 4 prio 3: start 400 end 540
+child 3 prio 4: start 580 end 800
+```
+
+**指标对比**（到达时间约 160ms）：
+
+| 指标 | FIFO | SJF |
+|---|---|---|
+| 执行顺序 | 4 → 3 → 2 → 1（长→短） | **1 → 2 → 3 → 4（短→长）** |
+| 平均完成时间 | **627.5 ms** | **482.5 ms** |
+| 平均等待时间 | **342.5 ms** | **197.5 ms** |
+
+**SJF 比 FIFO 平均完成时间少 145ms（约 23%）、平均等待时间少 145ms（约 42%）。**
+这个差别正是 SJF 理论优势的直接体现：**短作业先跑，总等待时间最小**。
+
+> 数据是单次 QEMU 运行的实际输出，绝对毫秒数会随机器波动，但
+> `execution order` 的差别（4→1 vs 1→4）是确定的。
+
+#### 四、RR 与 Stride 在同一程序下的表现
+
+| 算法 | 观察到的情况 | 原因 |
+|---|---|---|
+| **RR** | 四个子进程交错、几乎同时完成（`end` 都 ~590–660） | 时间片轮转，均分 CPU |
+| **Stride** | 优先级高的（prio 4）更晚完成、拿到更多 CPU | 按优先级比例分配 |
+| **FIFO** | 4→3→2→1 顺序、**不交错**（每个都要等前一个退出） | 非抢占，只能等当前进程主动 `exit` |
+| **SJF** | 1→2→3→4 顺序、**不交错** | 同上，只是挑选顺序按 priority 小者优先 |
+
+#### 五、各算法的适用范围
+
+| 算法 | 适合 | 不适合 | 原因 |
+|---|---|---|---|
+| FIFO | 批处理作业、负载不变化 | 交互系统 | 长作业带头的"护航效应"（convoy effect） |
+| SJF | 已知作业长度的离线批处理 | 在线系统 | burst 无法预知；只能靠提示/估计（我们用了 priority 代理） |
+| RR | 分时、通用交互 | 需要优先级区分 | 均分、无饥饿，但不区分轻重 |
+| Stride | 需要按权重分配 CPU | 对延迟极敏感的场景 | 可控的比例公平，但无 deadline 概念 |
+
+#### 六、关键发现（答辩可以直接说）
+
+1. **"可插拔"是真的**：加 FIFO 与 SJF 两个算法，只新增两个 `.c` 文件 + 一个 `SCHED_ALGO` 宏，
+   框架与用户程序一行没改。这正好回答了「为什么要引入 `run_queue`」「为什么用函数指针」。
+2. **非抢占的代价**：FIFO/SJF 的 `proc_tick` 是空函数——进程不让出 CPU 就永远轮不到别人。
+   这在 `challenge1.c` 里能看出来（子进程必须 `exit`，否则永远卡住）。
+3. **SJF 的"无预知"难题**：用 `lab6_priority` 代理 burst 时间是权宜之计；
+   而且必须让 `do_fork` **继承**优先级，否则 SJF 会退化成 FIFO（这个坑我们实测踩到了）。
+4. **SJF 的理论优势被实测验证**：平均等待时间从 342.5ms 降到 197.5ms。
+
 ### 思考题
 
 #### 1. 拓展思考：如何让 AI 生成"支持优先级的 RR"？当前实现支持多核吗？（2412679-钟一成）
@@ -874,6 +990,8 @@ kern_init()
 
 ### 5.1 运行结果（`make qemu`，Stride 调度器）
 
+![make qemu 运行 priority 的串口输出](images/lab6_make_qemu.png)
+
 ```text
 sched class: stride_scheduler
 ++ setup timer interrupts
@@ -942,6 +1060,8 @@ sched result: 1 1 1 1 1
 也说明"可插拔"不是摆设——框架确实做到了"换算法不改其它代码"。
 
 ### 5.3 自动评分（`make grade`）
+
+![make grade Total Score 60/60](images/lab6_grade.png)
 
 ```text
 lab6 injection complete

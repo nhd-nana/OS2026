@@ -421,6 +421,10 @@ do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
         goto fork_out;
     }
     proc->parent = current;
+    /* lab6 Challenge 1: 子进程继承父进程的调度优先级（这样 SJF 才能在入队时
+     * 看到正确的"预计 CPU 用量"；lab6 的 priority 程序里子进程随后会自己再设，
+     * 不影响原有行为）。 */
+    proc->lab6_priority = current->lab6_priority;
 
     if (setup_kstack(proc) != 0)
     {

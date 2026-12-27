@@ -37,6 +37,9 @@ CFLAGS  := -mcmodel=medany -O2 -std=gnu99 -Wno-unused
 CFLAGS	+= -fno-builtin -Wall -nostdinc $(DEFS)
 CFLAGS	+= -fno-stack-protector -ffunction-sections -fdata-sections
 CFLAGS	+= -g
+# lab6 Challenge 1: 0=RR 1=STRIDE 2=FIFO 3=SJF
+SCHED_ALGO ?= 1
+CFLAGS	+= -DSCHED_ALGO=$(SCHED_ALGO)
 # GCC 14: -Wint-conversion / -Wincompatible-pointer-types default to error
 CFLAGS	+= -Wno-int-conversion -Wno-incompatible-pointer-types
 CTYPE	:= c S

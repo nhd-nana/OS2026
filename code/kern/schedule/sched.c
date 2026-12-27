@@ -52,9 +52,28 @@ void sched_init(void)
 {
     list_init(&timer_list);
 
-    /* lab6: switch to Stride scheduler (lab6 function3 step).
-     * Change back to &default_sched_class to run Round-Robin. */
+    /* 选调度算法：默认 Stride（lab6 功能模块三）。
+     * 换算法只需改下面的 ALGO 宏，其余代码一律不动 —— 这正是可插拔框架的体现。
+     *
+     *   ALGO=0 : &default_sched_class  (Round-Robin，时间片轮转)
+     *   ALGO=1 : &stride_sched_class   (Stride，按优先级分配 CPU)
+     *   ALGO=2 : &fifo_sched_class     (Challenge 1，先来先服务，非抢占)
+     *   ALGO=3 : &sjf_sched_class      (Challenge 1，最短作业优先，非抢占)
+     */
+#ifndef SCHED_ALGO
+#define SCHED_ALGO 1
+#endif
+#if SCHED_ALGO == 0
+    sched_class = &default_sched_class;
+#elif SCHED_ALGO == 1
     sched_class = &stride_sched_class;
+#elif SCHED_ALGO == 2
+    sched_class = &fifo_sched_class;
+#elif SCHED_ALGO == 3
+    sched_class = &sjf_sched_class;
+#else
+#error "unknown SCHED_ALGO"
+#endif
 
     rq = &__rq;
     rq->max_time_slice = MAX_TIME_SLICE;
